@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -172,7 +173,7 @@ func TestKeyPage(t *testing.T) {
 	if body := form("good"); !strings.Contains(body, "Saved.") || strings.Contains(body, `value="good"`) || s.key() != "good" || s.model() != flash {
 		t.Error("the key was not saved")
 	}
-	if info, err := os.Stat(s.file); err != nil || info.Mode().Perm() != 0o600 {
+	if info, err := os.Stat(s.file); runtime.GOOS != "windows" && (err != nil || info.Mode().Perm() != 0o600) { // Windows has no file modes
 		t.Error("the settings file must be private", err)
 	}
 }
