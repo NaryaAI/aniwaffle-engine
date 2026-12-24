@@ -344,6 +344,47 @@ func TestUnusableKeys(t *testing.T) {
 	}
 }
 
+// Pasting a key does not help while the environment has one, and the page then has no field for it.
+func TestWrongKeyInTheEnvironment(t *testing.T) {
+	for from, s := range map[string]*server{"environment": first(setup(t, "bad")), "page": first(setup(t, ""))} {
+		if from == "page" {
+			s.change(func(c *config) { c.Key = "bad" })
+		}
+		query := ask(s, "POST", "/audio_query?speaker=6800&text=a", "", own, "").Body.String()
+		ask(s, "POST", "/synthesis?speaker=6800", query, own, "")
+		for path, want := range map[string]string{"/": "Correct it there", "/?ja": "環境変数を直して"} {
+			page := ask(s, "GET", path, "", own, "").Body.String()
+			if !strings.Contains(page, "401 unauthorized") || strings.Contains(page, want) != (from == "environment") || strings.Contains(page, `type="password"`) != (from == "page") {
+				t.Errorf("key from the %s: %s", from, page)
+			}
+		}
+	}
+}
+
+func first(s *server, _ *httptest.Server, _ *upstream) *server { return s }
+
+// The user has to find the page, whatever port the engine got.
+func TestAnotherPort(t *testing.T) {
+	const other = "127.0.0.1:50063"
+	for _, c := range []struct {
+		key    string
+		moved  bool
+		opened int
+	}{{"good", false, 0}, {"good", true, 1}, {"", false, 1}, {"", true, 1}} {
+		s, _, _ := setup(t, c.key)
+		opened := 0
+		s.moved, s.browse = c.moved, func() { opened++ }
+		s.welcome()
+		page := ask(s, "GET", "/", "", other, "").Body.String()
+		if opened != c.opened || strings.Contains(page, "now at <code>http://"+other+"</code>") != c.moved || strings.Contains(page, "Paste your") != (c.key == "") {
+			t.Errorf("%+v: opened %d, %s", c, opened, page)
+		}
+		if help := ask(s, "GET", "/engine_manifest", "", other, "").Body.String(); !strings.Contains(help, "(http://"+other+")") {
+			t.Error("the editor's help does not have the address in use")
+		}
+	}
+}
+
 func TestSettingsForm(t *testing.T) {
 	s, _, _ := setup(t, "")
 	if w := ask(s, "POST", "/", "key=good&model="+flash, own, ""); !strings.Contains(w.Body.String(), "Saved.") {

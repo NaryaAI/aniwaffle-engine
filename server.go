@@ -73,6 +73,7 @@ type problem struct {
 type server struct {
 	api        *client
 	host       string   // the address given with --host
+	moved      bool     // the editor gave the engine another port, because the usual one is in use
 	origins    []string // the web origins given with --allow-origin
 	browse     func()   // opens the settings page, or nil
 	onSpeakers func()   // called when a client loads the voices, or nil
@@ -82,9 +83,10 @@ type server struct {
 
 	saving sync.Mutex // one change of the settings file at a time
 
-	mu       sync.Mutex // never held while a reply is written or a file or the network is used
-	cfg      config     // replaced as a whole, so its dictionary can be read without the lock
-	problem  problem    // what went wrong last, for the settings page
+	mu       sync.Mutex      // never held while a reply is written or a file or the network is used
+	cfg      config          // replaced as a whole, so its dictionary can be read without the lock
+	problem  problem         // what went wrong last, for the settings page
+	expired  map[string]bool // lines whose recording is gone, until they play or the settings change
 	browseAt time.Time
 
 	voiceMu  sync.Mutex
@@ -94,7 +96,7 @@ type server struct {
 }
 
 func newServer(base, configDir, cacheDir, envKey string) (*server, error) {
-	s := &server{host: "127.0.0.1", file: filepath.Join(configDir, "config.json"), envKey: envKey, voices: builtIn}
+	s := &server{host: "127.0.0.1", file: filepath.Join(configDir, "config.json"), envKey: envKey, voices: builtIn, expired: map[string]bool{}}
 	var err error
 	if s.cfg, err = s.load(); err != nil {
 		return nil, err
@@ -195,14 +197,26 @@ func (s *server) setProblem(e *apiError) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.problem = problem{e, "", time.Now()}
+	clear(s.expired)
 }
 
 // played forgets the last problem if it was about this line.
 func (s *server) played(line string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(s.expired, line)
 	if s.problem.line == line {
 		s.problem = problem{}
+	}
+}
+
+// welcome opens the settings page at the start if the user has to know something: that the key is missing,
+// or that the engine has another address than usual.
+func (s *server) welcome() {
+	if s.key() == "" {
+		s.report(&apiError{401, "no_key", "No API key is set."}, "")
+	} else if s.moved {
+		s.browse()
 	}
 }
 
@@ -212,8 +226,17 @@ func (s *server) report(err error, line string) *apiError {
 	log.Print("problem: ", err)
 	e := problemOf(err)
 	s.mu.Lock()
-	s.problem = problem{e, line, time.Now()}
-	open := s.browse != nil && time.Since(s.browseAt) > 30*time.Second
+	open := time.Since(s.browseAt) > 30*time.Second
+	if e.code == expired { // Playing this line again can cost credits twice, so no other problem may hide it.
+		open = open || len(s.expired) == 0
+		s.expired[line] = true
+		if s.problem.line == line {
+			s.problem = problem{} // an earlier failure of the same line
+		}
+	} else {
+		s.problem = problem{e, line, time.Now()}
+	}
+	open = open && s.browse != nil
 	if open {
 		s.browseAt = time.Now()
 	}
@@ -302,7 +325,7 @@ func (s *server) handler() http.Handler {
 	}
 	ok("GET /version", version)
 	ok("GET /core_versions", []string{version})
-	ok("GET /engine_manifest", manifest())
+	m.HandleFunc("GET /engine_manifest", func(w http.ResponseWriter, r *http.Request) { reply(w, manifest("http://"+r.Host)) })
 	ok("GET /supported_devices", map[string]bool{"cpu": true, "cuda": false, "dml": false})
 	ok("GET /is_initialized_speaker", true) // nothing to load
 	m.HandleFunc("POST /initialize_speaker", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
@@ -394,7 +417,8 @@ func (s *server) handler() http.Handler {
 	})
 }
 
-func manifest() map[string]any {
+// manifest describes the engine to the editor. The editor's help shows the terms, and so the address in use.
+func manifest(address string) map[string]any {
 	var m map[string]any
 	if err := json.Unmarshal(manifestJSON, &m); err != nil {
 		panic(err)
@@ -410,10 +434,12 @@ func manifest() map[string]any {
 	m["icon"] = base64.StdEncoding.EncodeToString(orb("aniwaffle", 128))
 	m["terms_of_service"] = "Aniwaffleの音声をVOICEVOX互換APIで使うための非公式エンジンです。" +
 		"VOICEVOXプロジェクトが提供・承認するものではありません。\n\n" +
+		"設定ページ（APIキー、モデル、直前の問題）: [" + address + "](" + address + ")\n\n" +
 		"入力した文章は音声生成のためaniwaffle.comに送信され、Aniwaffleのクレジットを使います。\n\n" +
 		"利用規約: https://aniwaffle.com/terms.html\n"
 	m["update_infos"] = []any{
-		map[string]any{"version": version, "descriptions": []string{"通信が途切れたり混み合ったりしたあとの再生で、クレジットが二重にかかることがある問題を修正", "直前の問題を設定ページに時刻付きで表示"}, "contributors": []string{}},
+		map[string]any{"version": version, "descriptions": []string{"音声をパソコンに保存できなかったときの再生で、クレジットが二重にかかることがある問題を修正", "Aniwaffleに音声が残っていないときは、必ずページに表示", "別のポートで起動したときに設定ページを自動で表示", "ヘルプの「エンジンの利用規約」に設定ページへのリンクを追加"}, "contributors": []string{}},
+		map[string]any{"version": "0.1.3", "descriptions": []string{"通信が途切れたり混み合ったりしたあとの再生で、クレジットが二重にかかることがある問題を修正", "直前の問題を設定ページに時刻付きで表示"}, "contributors": []string{}},
 		map[string]any{"version": "0.1.2", "descriptions": []string{"Macで設定ページが開かない問題を修正", "[NASA]のような括弧付きの言葉を読み上げるように変更", "使えないボイスを一覧から除外", "設定の保存と通信をより安全に変更"}, "contributors": []string{}},
 		map[string]any{"version": "0.1.1", "descriptions": []string{"商用利用できるKohana、Miharu、Shihoを一覧の先頭に移動"}, "contributors": []string{}},
 		map[string]any{"version": "0.1.0", "descriptions": []string{"最初のバージョン"}, "contributors": []string{}},
@@ -521,7 +547,7 @@ func (s *server) synthesis(w http.ResponseWriter, r *http.Request) {
 	}
 	if speakable(text) {
 		pcm, err := s.api.speech(r.Context(), text, voice.ID, s.model(), rate)
-		if r.Context().Err() != nil {
+		if err != nil && err == r.Context().Err() {
 			return // nobody is there to read the answer
 		}
 		if err != nil {
@@ -594,6 +620,7 @@ func (s *server) page(w http.ResponseWriter, r *http.Request, notice string) {
 		p.apiError = &apiError{}
 	}
 	data := map[string]any{"Notice": notice, "Problem": p.code, "Status": p.status, "Detail": p.detail, "At": p.at.Format("15:04"), "Flash": s.cfg.Model == flash,
+		"Expired": len(s.expired), "Moved": s.moved,
 		"HasKey": s.envKey != "" || s.cfg.Key != "", "FromEnv": s.envKey != "", "URL": "http://" + r.Host}
 	s.mu.Unlock()
 	data["Ja"] = strings.HasPrefix(r.Header.Get("Accept-Language"), "ja") || strings.Contains(r.URL.RawQuery, "ja")

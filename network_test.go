@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -219,7 +221,7 @@ func TestLostNetwork(t *testing.T) {
 		if n := len(up.sent()) - before; n != 1 {
 			t.Errorf("%d requests for one line", n)
 		}
-		if len(s.api.jobs)+len(s.api.unsure) != 0 {
+		if len(s.api.jobs)+len(s.api.orders) != 0 {
 			t.Error("finished lines leave something behind")
 		}
 	})
@@ -277,7 +279,7 @@ func TestCallersWhoLeave(t *testing.T) {
 			if keys := up.sent(); len(keys) != 2 || keys[0] != keys[1] {
 				t.Error("the next play does not ask for the same result", len(keys))
 			}
-			if len(s.api.jobs)+len(s.api.unsure) != 0 {
+			if len(s.api.jobs)+len(s.api.orders) != 0 {
 				t.Error("the finished line leaves something behind")
 			}
 		})
@@ -361,31 +363,55 @@ func TestRetries(t *testing.T) {
 	})
 }
 
-// shop makes and charges one line per Idempotency-Key, like the API. While limited, it answers 429 before it looks at the key.
+// shop makes and charges one take per Idempotency-Key, like the API. Each take sounds different. A known key gets
+// its take again for 24 hours, then 410. While limited, it answers 429 before it looks at the key.
 type shop struct {
-	paid                map[string]bool
-	lose, limited, deny int // how many of the next answers are lost, 429 or 402
+	paid                map[string]*take
+	lose, limited, deny int  // how many of the next answers are lost, 429 or 402
+	cut                 bool // a 410 arrives without the end of its body
+}
+
+type take struct {
+	sound byte
+	at    time.Time
 }
 
 func (b *shop) serve(_ int, w http.ResponseWriter, r *http.Request) {
+	refuse := func(status int, body string) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		io.WriteString(w, body)
+	}
 	if b.limited > 0 {
 		b.limited--
-		w.WriteHeader(429)
-		io.WriteString(w, `{"code":"rate_limited"}`)
+		refuse(429, `{"code":"rate_limited"}`)
 		return
 	}
 	if b.deny > 0 {
 		b.deny--
-		w.WriteHeader(402)
-		io.WriteString(w, `{"code":"insufficient_credit"}`)
+		refuse(402, `{"code":"insufficient_credit"}`)
 		return
 	}
-	b.paid[r.Header.Get("Idempotency-Key")] = true
+	key := r.Header.Get("Idempotency-Key")
+	made := b.paid[key]
+	if made != nil && time.Since(made.at) > 24*time.Hour {
+		if b.cut {
+			refuse(410, `{"code":"idempotency_res`)
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		}
+		refuse(410, `{"code":"idempotency_result_unavailable","detail":"d"}`)
+		return
+	}
+	if made == nil {
+		made = &take{byte(len(b.paid) + 1), time.Now()}
+		b.paid[key] = made
+	}
 	if b.lose > 0 {
 		b.lose--
 		panic(http.ErrAbortHandler)
 	}
-	w.Write(make([]byte, 9600))
+	w.Write(bytes.Repeat([]byte{made.sound}, 9600))
 }
 
 func TestOneLineIsPaidOnce(t *testing.T) {
@@ -393,35 +419,154 @@ func TestOneLineIsPaidOnce(t *testing.T) {
 		before shop   // what the next answers are
 		want   string // the start of the error, or empty for a line that plays
 	}
-	for name, plays := range map[string][]play{
-		"lost, 429, success":          {{shop{lose: 1}, "502 "}, {shop{limited: 1}, ""}},
-		"429 until it gives up":       {{shop{limited: 6}, "429 "}, {shop{}, ""}},
-		"lost, 429 until it gives up": {{shop{lose: 1}, "502 "}, {shop{limited: 6}, "429 "}, {shop{}, ""}},
-		"lost, no credits, success":   {{shop{lose: 1}, "502 "}, {shop{deny: 1}, "402 "}, {shop{}, ""}},
+	const day = 25 * time.Hour
+	for name, c := range map[string]struct {
+		wait  time.Duration // between the plays
+		full  bool          // the disk takes no recording until the last play
+		plays []play
+	}{
+		"lost, 429, success":               {plays: []play{{shop{lose: 1}, "502 "}, {shop{limited: 1}, ""}}},
+		"429 until it gives up":            {plays: []play{{shop{limited: 6}, "429 "}, {shop{}, ""}}},
+		"lost, 429 until it gives up":      {plays: []play{{shop{lose: 1}, "502 "}, {shop{limited: 6}, "429 "}, {shop{}, ""}}},
+		"lost, no credits, success":        {plays: []play{{shop{lose: 1}, "502 "}, {shop{deny: 1}, "402 "}, {shop{}, ""}}},
+		"not saved, played again":          {full: true, plays: []play{{shop{}, ""}, {shop{}, ""}, {shop{}, ""}}},
+		"not saved, no credits, success":   {full: true, plays: []play{{shop{}, ""}, {shop{deny: 1}, "402 "}, {shop{}, ""}}},
+		"lost, expired, new order":         {wait: day, plays: []play{{shop{lose: 1}, "502 "}, {shop{}, "410 "}, {shop{}, ""}}},
+		"not saved, expired, new order":    {wait: day, full: true, plays: []play{{shop{}, ""}, {shop{}, "410 "}, {shop{}, ""}}},
+		"lost, expired, cut, new order":    {wait: day, plays: []play{{shop{lose: 1}, "502 "}, {shop{cut: true}, "410 "}, {shop{}, ""}}},
+		"lost, expired but busy, then 410": {wait: day, plays: []play{{shop{lose: 1}, "502 "}, {shop{limited: 6}, "429 "}, {shop{}, "410 "}, {shop{}, ""}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			inBubble(t, func(t *testing.T, s *server, up *speaker, _ *cable) {
-				paid := map[string]bool{}
-				for i, p := range plays {
+				speak := func(text string) ([]byte, error) {
+					return s.api.speech(t.Context(), text, "builtin_voice_068", mono, 48000)
+				}
+				paid, warned, sound := map[string]*take{}, 0, byte(0)
+				cache := s.api.cacheDir
+				if c.full {
+					s.api.cacheDir = filepath.Join(s.file, "x") // no folder can be made in a file
+					os.WriteFile(s.file, nil, 0o600)
+				}
+				for i, p := range c.plays {
+					if i > 0 {
+						time.Sleep(c.wait)
+						up.set(func(_ int, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) })
+						speak("another line that fails")
+					}
+					if i == len(c.plays)-1 {
+						s.api.cacheDir = cache
+					}
 					p.before.paid = paid
 					up.set(p.before.serve)
-					_, err := s.api.speech(t.Context(), "一", "builtin_voice_068", mono, 48000)
+					pcm, err := speak("一")
 					if p.want == "" && err != nil || p.want != "" && (err == nil || !strings.HasPrefix(err.Error(), p.want)) {
 						t.Errorf("play %d: %v", i+1, err)
 					}
-				}
-				keys := up.sent()
-				for _, key := range keys {
-					if key != keys[0] {
-						t.Fatal("a line that may be paid was asked for with another key")
+					if p.want == "410 " {
+						warned++
+						sound = 0
+						if err != nil && !strings.Contains(err.Error(), "may already have been charged") {
+							t.Error(err)
+						}
+					}
+					if err == nil {
+						if sound != 0 && pcm[0] != sound {
+							t.Errorf("play %d is another take", i+1)
+						}
+						sound = pcm[0]
+					}
+					if len(paid) > 1+warned {
+						t.Fatalf("play %d: paid %d times after %d warnings", i+1, len(paid), warned)
 					}
 				}
-				if len(paid) != 1 || len(s.api.unsure) != 0 {
-					t.Error("paid", len(paid), "left", len(s.api.unsure))
+				t.Logf("paid %d, warned %d, requests %d", len(paid), warned, len(up.sent()))
+				if len(paid) != 1+warned || len(s.api.orders) > 1 { // the other line still has its order
+					t.Error("paid", len(paid), "warned", warned, "orders left", len(s.api.orders))
 				}
 			})
 		})
 	}
+}
+
+// left is the context of a caller who leaves just after the answer has arrived.
+type left struct {
+	context.Context
+	answered *atomic.Bool
+}
+
+func (c left) Err() error {
+	if c.answered.Load() {
+		return context.Canceled
+	}
+	return nil
+}
+
+// A caller can leave in the moment the 410 arrives. A new order is only right if the message went somewhere.
+func TestExpiredIsToldToSomeone(t *testing.T) {
+	inBubble(t, func(t *testing.T, s *server, up *speaker, _ *cable) {
+		answered := &atomic.Bool{}
+		up.set(func(_ int, w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(410)
+			answered.Store(true)
+		})
+		if _, err := s.api.make(t.Context(), "id", "一", "builtin_voice_068", mono, 48000); err == nil || s.api.orders["id"] == "" {
+			t.Error("the order was forgotten before anyone was told", err)
+		}
+		query := ask(s, "POST", "/audio_query?speaker=6800&text=a", "", own, "").Body.String()
+		answered.Store(false)
+		r := httptest.NewRequest("POST", "/synthesis?speaker=6800", strings.NewReader(query)).WithContext(left{context.Background(), answered})
+		r.Host = own
+		s.handler().ServeHTTP(httptest.NewRecorder(), r)
+		page := ask(s, "GET", "/", "", own, "").Body.String()
+		if len(s.api.orders) != 1 || !strings.Contains(page, "may already have been charged") {
+			t.Error("the order was forgotten, but the page does not say so", s.api.orders, page)
+		}
+	})
+}
+
+// One line of an export has expired, the others fail for another reason, in any order. The page has to say both.
+func TestExpiredIsOnThePage(t *testing.T) {
+	inBubble(t, func(t *testing.T, s *server, up *speaker, _ *cable) {
+		opened := 0
+		s.browse = func() { opened++ }
+		play := func(text string, status int) {
+			t.Helper()
+			up.set(func(_ int, w http.ResponseWriter, _ *http.Request) {
+				if status != 200 {
+					w.WriteHeader(status)
+				} else {
+					w.Write(make([]byte, 9600))
+				}
+			})
+			query := ask(s, "POST", "/audio_query?speaker=6800&text="+text, "", own, "").Body.String()
+			if w := ask(s, "POST", "/synthesis?speaker=6800", query, own, ""); w.Code != status {
+				t.Errorf("%s: %d", text, w.Code)
+			}
+		}
+		page := func() string { return ask(s, "GET", "/", "", own, "").Body.String() }
+		play("a", 503)
+		play("b", 410) // seconds after the page was opened for a
+		if opened != 2 {
+			t.Error("the page opened", opened, "times")
+		}
+		play("c", 410)
+		play("d", 503)
+		if p := page(); opened != 2 || !strings.Contains(p, "no longer available: 2.") || !strings.Contains(p, "may already have been charged") || !strings.Contains(p, "503 http_503") {
+			t.Error(opened, p)
+		}
+		play("b", 200)
+		if !strings.Contains(page(), "no longer available: 1.") {
+			t.Error("the line that plays again is still counted")
+		}
+		play("e", 503)
+		play("e", 410)
+		if strings.Contains(page(), "503 http_503") {
+			t.Error("the page still shows an older failure of the expired line")
+		}
+		if ask(s, "POST", "/", "model="+mono, own, ""); strings.Contains(page(), "no longer available") {
+			t.Error("changed settings start afresh")
+		}
+	})
 }
 
 func TestNobodyWaitsAnyMore(t *testing.T) {

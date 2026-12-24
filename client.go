@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"maps"
 	"mime"
 	"net"
 	"net/http"
@@ -26,7 +25,7 @@ import (
 )
 
 const (
-	version    = "0.1.3"
+	version    = "0.1.4"
 	userAgent  = "aniwaffle-voicevox/" + version
 	clientName = "voicevox/" + version // sent as X-Aniwaffle-Client
 	mono       = "waffle:0.1-preview"
@@ -35,12 +34,14 @@ const (
 )
 
 const (
-	errorLimit  = 64 << 10       // bytes read of an error answer
-	voicesLimit = 4 << 20        // bytes of the voice list
-	audioLimit  = 256 << 20      // bytes of one line, about 46 minutes at 48 kHz
-	detailLimit = 300            // characters shown of the API's explanation
-	replayTime  = 24 * time.Hour // how long the API keeps the result of an Idempotency-Key
+	errorLimit  = 64 << 10  // bytes read of an error answer
+	voicesLimit = 4 << 20   // bytes of the voice list
+	audioLimit  = 256 << 20 // bytes of one line, about 46 minutes at 48 kHz
+	detailLimit = 300       // characters shown of the API's explanation
 )
+
+// expired means that the API no longer has the recording of an order, which may have been charged.
+const expired = "idempotency_result_unavailable"
 
 // apiError is a problem to show to the user. status and code come from the API.
 type apiError struct {
@@ -59,8 +60,8 @@ type client struct {
 	http     http.Client
 	slots    chan struct{} // the editor exports every line at once; Free allows 3 requests at a time
 	mu       sync.Mutex
-	jobs     map[string]*job    // line ID to the work on it, only while it runs
-	unsure   map[string]pending // line ID to a request whose result is not known
+	jobs     map[string]*job   // line ID to the work on it, only while it runs
+	orders   map[string]string // line ID to the Idempotency-Key it is asked for with, until it is saved or expired
 }
 
 // job is one line being made. Everyone who asks for the same line meanwhile waits for the same job.
@@ -72,17 +73,12 @@ type job struct {
 	err     error
 }
 
-type pending struct {
-	once string // the Idempotency-Key to ask with again
-	at   time.Time
-}
-
 func newClient(base, cacheDir string, key func() string) *client {
 	return &client{base: base, key: key, cacheDir: cacheDir,
 		http: http.Client{Timeout: 3 * time.Minute, Transport: newTransport(3 * time.Second),
 			// The key and the text go to one address only. The redirect comes back as the answer and is refused.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		slots: make(chan struct{}, 2), jobs: map[string]*job{}, unsure: map[string]pending{}}
+		slots: make(chan struct{}, 2), jobs: map[string]*job{}, orders: map[string]string{}}
 }
 
 // newTransport notices a lost network quickly without limiting how long an answer may take.
@@ -249,6 +245,9 @@ func (c *client) speech(ctx context.Context, text, voice, model string, rate int
 
 		select {
 		case <-j.done:
+			if e, ok := j.err.(*apiError); ok && e.code == expired {
+				c.forget(id) // only here: the caller is still there and gets the message
+			}
 			return j.pcm, j.err
 		case <-ctx.Done():
 			c.mu.Lock()
@@ -261,16 +260,22 @@ func (c *client) speech(ctx context.Context, text, voice, model string, rate int
 	}
 }
 
-// remember keeps the Idempotency-Key of a request that may be finished and paid for, so that the next play
-// asks for the same result. Without a key it forgets the line.
-func (c *client) remember(id, once string) {
+// order gives the Idempotency-Key of a line. It stays the same after every failure, because an earlier request
+// may have been charged. The next request with it then gets the same recording.
+func (c *client) order(id string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.unsure, id)
-	if once != "" {
-		maps.DeleteFunc(c.unsure, func(_ string, p pending) bool { return time.Since(p.at) > replayTime })
-		c.unsure[id] = pending{once, time.Now()}
+	if c.orders[id] == "" {
+		c.orders[id] = rand.Text()
 	}
+	return c.orders[id]
+}
+
+// forget makes the next request for a line a new order. The line is saved, or the caller learns that it expired.
+func (c *client) forget(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.orders, id)
 }
 
 func (c *client) make(ctx context.Context, id, text, voice, model string, rate int) ([]byte, error) {
@@ -290,12 +295,7 @@ func (c *client) make(ctx context.Context, id, text, voice, model string, rate i
 		return nil, ctx.Err()
 	}
 	defer func() { <-c.slots }()
-	c.mu.Lock()
-	once := c.unsure[id].once
-	c.mu.Unlock()
-	if once == "" {
-		once = rand.Text()
-	}
+	once := c.order(id)
 	for try := 0; ; try++ {
 		if ctx.Err() != nil { // the slot and the last listener's leaving can come at the same moment
 			return nil, ctx.Err()
@@ -304,38 +304,31 @@ func (c *client) make(ctx context.Context, id, text, voice, model string, rate i
 		if err == nil {
 			err = checkAudio(pcm, header.Get("Content-Type"), rate)
 		}
-		if ctx.Err() != nil && err != nil {
-			c.remember(id, once)
+		if err == nil {
+			log.Printf("generated a line of %d characters", len([]rune(text)))
+			if err := c.save(file, pcm); err != nil {
+				log.Print("could not save the line, playing it again asks for the same recording: ", err)
+			} else {
+				c.forget(id)
+			}
+			return pcm, nil
+		}
+		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		e, failed := err.(*apiError)
-		running := failed && e.code == "idempotency_in_progress"
-		gone := failed && e.code == "idempotency_result_unavailable"
-		limited := failed && e.status == 429
-		switch {
-		case err == nil || gone:
-			c.remember(id, "")
-		case failed && e.status >= 500 || running || limited:
-			c.remember(id, once) // it may have been made, now or by an earlier request with this key
-		} // Any other refusal says nothing about an earlier request, so its key stays on record.
-		if gone { // Only the user can decide to pay for another take.
-			return nil, &apiError{410, e.code, "The recording is no longer available. It may already have been charged. " +
+		e := problemOf(err)
+		if e.status == 410 { // Only the user can decide to pay for another take.
+			return nil, &apiError{410, expired, "The recording is no longer available. It may already have been charged. " +
 				"Playing the line again makes a new one and can cost credits."}
 		}
-		if (running || limited) && try < 5 {
-			wait, _ := strconv.Atoi(header.Get("Retry-After"))
-			select {
-			case <-time.After(time.Duration(min(max(wait, 1), 15)) * time.Second):
-			case <-ctx.Done():
-			}
-			continue
-		}
-		if err != nil {
+		if (e.code != "idempotency_in_progress" && e.status != 429) || try == 5 {
 			return nil, err
 		}
-		log.Printf("generated a line of %d characters", len([]rune(text)))
-		c.save(file, pcm)
-		return pcm, nil
+		wait, _ := strconv.Atoi(header.Get("Retry-After"))
+		select {
+		case <-time.After(time.Duration(min(max(wait, 1), 15)) * time.Second):
+		case <-ctx.Done():
+		}
 	}
 }
 
@@ -348,16 +341,16 @@ func checkAudio(pcm []byte, contentType string, rate int) error {
 	return nil
 }
 
-func (c *client) save(file string, pcm []byte) {
-	err := os.MkdirAll(c.cacheDir, 0o700)
-	if err == nil {
-		if err = os.WriteFile(file+".tmp", pcm, 0o600); err == nil {
-			err = os.Rename(file+".tmp", file)
-		}
+// save keeps a line on disk and makes room for it.
+func (c *client) save(file string, pcm []byte) error {
+	if err := os.MkdirAll(c.cacheDir, 0o700); err != nil {
+		return err
 	}
-	if err != nil {
-		log.Print("could not save the line, playing it again will use credits: ", err)
-		return
+	if err := os.WriteFile(file+".tmp", pcm, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(file+".tmp", file); err != nil {
+		return err
 	}
 	entries, _ := os.ReadDir(c.cacheDir)
 	var infos []os.FileInfo
@@ -376,4 +369,5 @@ func (c *client) save(file string, pcm []byte) {
 			total -= i.Size()
 		}
 	}
+	return nil
 }

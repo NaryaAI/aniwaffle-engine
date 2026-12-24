@@ -1,6 +1,6 @@
 # Aniwaffle Engine
 
-A small local program that answers the [VOICEVOX engine HTTP API](https://github.com/VOICEVOX/voicevox_engine) and speaks with [Aniwaffle](https://aniwaffle.com) voices. The VOICEVOX editor can add it as an extra engine, and other tools that accept a VOICEVOX engine address can point at it.
+A small local program that answers the [VOICEVOX engine HTTP API](https://github.com/VOICEVOX/voicevox_engine) and speaks English and Japanese with [Aniwaffle](https://aniwaffle.com) voices. The VOICEVOX editor can add it as an extra engine, and other tools that accept a VOICEVOX engine address can point at it.
 
 This is an unofficial, independent program. It is not made, approved or supported by the VOICEVOX project, and it contains none of its code, voices or artwork.
 
@@ -12,7 +12,7 @@ Install the `.vvpp` package in the editor. To run the program on its own, rename
 ./aniwaffle-engine
 ```
 
-It listens on `http://127.0.0.1:50062`. If no API key is set, it tries to open a settings page there. If that port is taken, the editor picks another one, while the program on its own stops with an error. The log line "Aniwaffle Engine … is ready at" names the address. In the editor, **ヘルプ** › **お問い合わせ** › **ログフォルダを開く** leads to the log.
+It listens on `http://127.0.0.1:50062` and prints this address. If no API key is set, it tries to open a settings page there. If that port is taken, the program on its own stops with an error. The editor picks another port, says so in a message, and the engine opens the page at its new address. In the editor, **ヘルプ** › **エンジンの利用規約** under **Aniwaffle Engine** always has a link to the page in use.
 
 The packages are not signed, so Windows or macOS may warn about the program or block it.
 
@@ -24,9 +24,9 @@ The packages are not signed, so Windows or macOS may warn about the program or b
 | `--no-browser` | Never open the settings page by itself |
 | `--trace` | Log the method and path of each request that passes the checks for host and origin |
 
-`ANIWAFFLE_API_KEY` in the environment takes priority over a saved key. A key with a space or line break in it is refused, not corrected.
+`ANIWAFFLE_API_KEY` in the environment takes priority over a saved key, and the page then has no field for a key. To change it, change the environment and start the engine again. A key with a space or line break in it is refused, not corrected.
 
-Each request to Aniwaffle names the tool and its version in the header `X-Aniwaffle-Client: voicevox/0.1.3`.
+Each request to Aniwaffle names the tool and its version in the header `X-Aniwaffle-Client: voicevox/0.1.4`.
 
 ## Who can use it
 
@@ -45,7 +45,7 @@ The engine has no login, like VOICEVOX's own engine. While it runs, every progra
 | Text | Spoken as written. A line break is sent as a space. |
 | [Tags of Waffle](https://aniwaffle.com/docs/emotion-tags) | Passed on. Anything else in brackets is text and is spoken, for example `[NASA]`. A pair that is not closed is refused by the API. With **メモ機能** on, the editor removes everything in square brackets before the engine sees it. |
 | Reading of a phrase, phrase deletion, reading dictionary | Used. The dictionary is a plain replacement of the word by its reading. The longest word wins, then the higher priority. |
-| Style | Puts one tag around the line, unless the line has a paired tag of its own |
+| Style | Puts one tag around the line, unless the line has a paired tag of its own. Only voices with `voice_tags` in their `capabilities` have the nine styles, the others have only ノーマル (normal). All built-in voices have them. |
 | Volume, silence before and after, sampling rate, stereo | Used. Stereo is the same sound on both sides. |
 | Accent, pitch, intonation, phoneme and pause length, speed | Accepted and ignored. The voice decides them from the text. |
 | Morphing, singing, streaming, presets | Not offered |
@@ -58,11 +58,11 @@ Voices of other suppliers in your workspace are not listed, because they cannot 
 
 ## Credits and network
 
-A new recording is made when the final text (after dictionary, reading and style), the voice, the model or the source sampling rate (24, 44.1 or 48 kHz) is new. A repeat uses no credits while the recording is in the cache. Recordings that were deleted, could not be saved or gave way to newer ones are made again.
+A new recording is made when the final text (after dictionary, reading and style), the voice, the model or the source sampling rate (24, 44.1 or 48 kHz) is new. A style that changes nothing, because the line has its own tags, needs no new recording. A repeat uses no credits while the recording is in the cache. Recordings that were deleted or gave way to newer ones are made again. An exported file is not part of the cache.
 
 The editor keeps recordings of its own while a project is open and may play one without asking the engine. After changing the model, save the project and open it again.
 
-Without a network a request usually fails with status 502 within about 9 seconds. One attempt may take up to 3 minutes, and waiting for other lines or retries comes on top. If the result of a request is unknown, for example after a lost connection, or the limit for requests was reached (429), every retry and the next play use the same `Idempotency-Key`, so the line is charged once. If the API no longer has the result (410), the engine stops and says that the line may already have been charged. Only the next play makes a new recording, which can cost credits a second time. So can playing the line after the engine was restarted, because it forgets the keys then.
+Without a network a request usually fails with status 502 within about 9 seconds. One attempt may take up to 3 minutes, and waiting for other lines or retries comes on top. Each line gets one `Idempotency-Key`. Every retry and every later play uses it, after any failure, until the recording is saved on disk. So the line is charged once, also if the connection was lost or the disk was full. The API keeps a result for 24 hours. If it no longer has it (410), the engine stops and says that the line may already have been charged. Only the next play makes a new recording, which can cost credits a second time. So can playing an unsaved line after the engine was restarted, because it forgets the keys then.
 
 If you stop waiting for a line, the engine sends nothing more for it. What was already sent may still be charged.
 

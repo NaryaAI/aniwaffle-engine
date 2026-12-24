@@ -42,9 +42,11 @@ func openBrowser(url string) {
 	}()
 }
 
+const defaultPort = 50062 // also in engine_manifest.json and page.html
+
 func main() {
 	host := flag.String("host", "127.0.0.1", "address to listen on")
-	port := flag.Int("port", 50062, "port to listen on")
+	port := flag.Int("port", defaultPort, "port to listen on")
 	origins := flag.String("allow-origin", "", "web origins that may call the engine, separated by commas")
 	noBrowser := flag.Bool("no-browser", false, "never open the settings page by itself")
 	trace := flag.Bool("trace", false, "log each request's path")
@@ -84,16 +86,13 @@ func main() {
 	log.Print("Aniwaffle Engine ", version, " is ready at ", address)
 	if !*noBrowser {
 		s.browse = func() { openBrowser(address) }
-		ask := sync.OnceFunc(func() {
-			if s.key() == "" {
-				s.report(&apiError{401, "no_key", "No API key is set."}, "")
-			}
-		})
+		welcome := sync.OnceFunc(s.welcome)
 		if os.Getenv("VV_OUTPUT_LOG_UTF8") != "" { // set by the editor
+			s.moved = *port != defaultPort
 			// The editor's window is not up yet and would hide the page, so wait until it loads the voices.
-			s.onSpeakers = func() { time.AfterFunc(4*time.Second, ask) }
+			s.onSpeakers = func() { time.AfterFunc(4*time.Second, welcome) }
 		} else {
-			ask()
+			welcome()
 		}
 	}
 	log.Fatal(s.serve(listener))
