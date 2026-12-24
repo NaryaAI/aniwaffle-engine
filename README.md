@@ -12,7 +12,7 @@ Install the `.vvpp` package in the editor. To run the program on its own, rename
 ./aniwaffle-engine
 ```
 
-It listens on `http://127.0.0.1:50062` and prints this address. If no API key is set, it tries to open a settings page there. If that port is taken, the program on its own stops with an error. The editor picks another port, says so in a message, and the engine opens the page at its new address. In the editor, **ヘルプ** › **エンジンの利用規約** under **Aniwaffle Engine** always has a link to the page in use.
+It listens on `http://127.0.0.1:50062` and prints this address. If no API key is set, it tries to open a settings page there. If that port is taken, the program on its own stops with an error. The editor picks another port, and the engine then opens the page at its new address. In the editor, **ヘルプ** › **エンジンの利用規約** under **Aniwaffle Engine** always has a link to the page in use.
 
 The packages are not signed, so Windows or macOS may warn about the program or block it.
 
