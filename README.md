@@ -24,7 +24,7 @@ It listens on `http://127.0.0.1:50062` and opens a settings page there for the A
 
 `ANIWAFFLE_API_KEY` in the environment takes priority over a saved key.
 
-Each request names the tool and its version (`X-Aniwaffle-Client: voicevox/0.1.1`) and nothing about you or your computer.
+Each request names the tool and its version in the header `X-Aniwaffle-Client: voicevox/0.1.1`.
 
 ## What carries over
 
