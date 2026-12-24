@@ -18,13 +18,15 @@
 <h1>Aniwaffle Engine</h1>
 {{if .Problem}}<p class="box" role="alert">
 {{- if eq .Problem "no_key"}}{{if .Ja}}AniwaffleのAPIキーを貼り付けて保存してください。{{else}}Paste your Aniwaffle API key and save it.{{end}}
-{{- else if or (eq .Problem "unauthorized") (eq .Problem "api_key_disabled")}}{{if .Ja}}APIキーが正しくないか、無効になっています。もう一度貼り付けてください。{{else}}The API key is wrong or disabled. Paste it again.{{end}}
-{{- else if eq .Problem "insufficient_credit"}}{{if .Ja}}クレジットが足りないか、1行が長すぎます。Freeプランは1行500文字までです。{{else}}Your credits are too low, or the line is too long. Free allows 500 characters per line.{{end}}
-{{- else if eq .Problem "invalid_request"}}{{if .Ja}}この行は読み上げられませんでした。タグの書き方を確認してください。{{else}}This line was not accepted. Check its tags.{{end}}
+{{- else if or (eq .Problem "unauthorized") (eq .Problem "api_key_disabled") (eq .Problem "bad_key")}}{{if .Ja}}APIキーが正しくないか、無効になっています。もう一度貼り付けてください。{{else}}The API key is wrong or disabled. Paste it again.{{end}}
+{{- else if eq .Problem "insufficient_credit"}}{{if .Ja}}クレジットが足りないか、1行が長すぎます。Freeプランは1行500文字までで、タグ、スタイル、辞書の読みも数えます。行を短くするか、スタイルをノーマルにしてください。{{else}}Your credits are too low, or the line is too long. Free allows 500 characters per line, and tags, the style and dictionary readings count. Shorten the line or use the normal style (ノーマル).{{end}}
+{{- else if eq .Problem "invalid_request"}}{{if .Ja}}この行は読み上げられませんでした。下の説明を確認してください。{{else}}This line was not accepted. The reason is below.{{end}}
 {{- else if eq .Problem "rate_limited"}}{{if .Ja}}混み合っています。少し待ってからもう一度再生してください。{{else}}Aniwaffle is busy. Wait a moment, then play the line again.{{end}}
 {{- else if eq .Problem "network"}}{{if .Ja}}aniwaffle.comに接続できません。ネットワークを確認して、もう一度再生してください。{{else}}aniwaffle.com cannot be reached. Check your connection, then play the line again.{{end}}
+{{- else if eq .Problem "line_too_long"}}{{if .Ja}}1行が長すぎます。行を分けてください。{{else}}The line is too long. Split it.{{end}}
+{{- else if eq .Problem "not_saved"}}{{if .Ja}}設定を保存できませんでした。これまでの設定をそのまま使います。{{else}}The settings could not be saved. The previous settings stay in use.{{end}}
 {{- else}}{{if .Ja}}音声を生成できませんでした。{{else}}The line could not be generated.{{end}}
-{{- end}}{{if and .Detail (ne .Problem "no_key")}}<br><small>{{.Problem}}: {{.Detail}}</small>{{end}}</p>
+{{- end}}{{if ne .Problem "no_key"}}<br><small>{{.Status}} {{.Problem}}{{if .Detail}}: {{.Detail}}{{end}}</small>{{end}}</p>
 {{else if .Notice}}<p class="box good" role="status">{{if .Ja}}保存しました。エディターに戻って再生してください。自分で作った音声は、エンジンを再起動すると一覧に出ます。{{else}}Saved. Go back to the editor and press play. Voices you made yourself appear after you restart the engine.{{end}}</p>
 {{end}}<form method="post" action="/{{if .Ja}}?ja{{end}}">
 {{if .FromEnv}}<p>{{if .Ja}}環境変数 <code>ANIWAFFLE_API_KEY</code> のAPIキーを使っています。{{else}}Using the API key from <code>ANIWAFFLE_API_KEY</code>.{{end}}</p>
@@ -32,8 +34,8 @@
 <input type="password" name="key" autocomplete="off" {{if .HasKey}}placeholder="{{if .Ja}}保存済み（変更するときだけ入力）{{else}}Saved. Fill in only to change it.{{end}}"{{else}}placeholder="awp_..." required autofocus{{end}}>
 <small><a href="https://aniwaffle.com/app/keys" target="_blank" rel="noreferrer">{{if .Ja}}APIキーを作る{{else}}Create an API key{{end}}</a></small></label>
 {{end}}<div class="field">{{if .Ja}}モデル{{else}}Model{{end}}<br>
-<label><input type="radio" name="model" value="waffle:0.1-preview" {{if not .Flash}}checked{{end}}> Waffle Mono <small>{{if .Ja}}表現力がもっとも豊か{{else}}the most expressive{{end}}</small></label><br>
-<label><input type="radio" name="model" value="waffle:0.1-flash-preview" {{if .Flash}}checked{{end}}> Waffle Mono Flash <small>{{if .Ja}}クレジットが半分{{else}}half the credits{{end}}</small></label></div>
+<label><input type="radio" name="model" value="waffle:0.1-preview" {{if not .Flash}}checked{{end}}> Waffle Mono <small>{{if .Ja}}最初の設定。表現力がもっとも豊か{{else}}the default, the most expressive{{end}}</small></label><br>
+<label><input type="radio" name="model" value="waffle:0.1-flash-preview" {{if .Flash}}checked{{end}}> Waffle Mono Flash <small>{{if .Ja}}クレジットの消費レートが半分{{else}}half the credit rate{{end}}</small></label></div>
 <button>{{if .Ja}}保存{{else}}Save{{end}}</button>
 </form>
 <footer><p><small>{{if .Ja}}ほかのツールから使うときのアドレス: <code>{{.URL}}</code><br>このエンジンは非公式です。VOICEVOXプロジェクトとは関係ありません。{{else}}Address for other tools: <code>{{.URL}}</code><br>This engine is unofficial and not connected with the VOICEVOX project.{{end}}</small></p></footer>

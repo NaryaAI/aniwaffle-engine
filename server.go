@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"html/template"
+	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -31,7 +33,11 @@ var pageHTML string
 //go:embed licenses/GO_LICENSE
 var goLicense string
 
-const defaultRate = 48000
+const (
+	defaultRate = 48000
+	bodyLimit   = 4 << 20 // bytes of one local request, a dictionary import is the largest
+	bodyTime    = time.Minute
+)
 
 type Word struct {
 	Surface               string `json:"surface"`
@@ -59,36 +65,54 @@ type config struct {
 
 type server struct {
 	api        *client
-	origins    []string
-	browse     func() // opens the settings page, or nil
-	onSpeakers func() // called when a client loads the voices, or nil
+	host       string   // the address given with --host
+	origins    []string // the web origins given with --allow-origin
+	browse     func()   // opens the settings page, or nil
+	onSpeakers func()   // called when a client loads the voices, or nil
 	file       string
 	envKey     string
 	trace      bool
 
-	mu       sync.Mutex
-	cfg      config
-	problem  string // code of the last problem
-	detail   string
+	saving sync.Mutex // one change of the settings file at a time
+
+	mu       sync.Mutex // never held while a reply is written or a file or the network is used
+	cfg      config     // replaced as a whole, so its dictionary can be read without the lock
+	problem  *apiError  // the last problem
 	browseAt time.Time
 
 	voiceMu  sync.Mutex
-	voices   []Voice
+	voices   []Voice // replaced as a whole
 	voicesAt time.Time
+	fetch    *voiceFetch // running request for the list, or nil
 }
 
-func newServer(base, configDir, cacheDir, envKey string) *server {
-	s := &server{file: filepath.Join(configDir, "config.json"), envKey: envKey, voices: builtIn}
-	if b, err := os.ReadFile(s.file); err == nil {
-		if err := json.Unmarshal(b, &s.cfg); err != nil {
-			log.Fatalf("%s is damaged. Delete it and set the key again.", s.file)
-		}
-	}
-	if s.cfg.Words == nil {
-		s.cfg.Words = map[string]Word{}
+func newServer(base, configDir, cacheDir, envKey string) (*server, error) {
+	s := &server{host: "127.0.0.1", file: filepath.Join(configDir, "config.json"), envKey: strings.TrimSpace(envKey), voices: builtIn}
+	var err error
+	if s.cfg, err = s.load(); err != nil {
+		return nil, err
 	}
 	s.api = newClient(base, cacheDir, s.key)
-	return s
+	return s, nil
+}
+
+// load reads the settings file. Only a missing file means that there are no settings yet: taking an
+// unreadable one for empty would erase the key and the dictionary at the next change.
+func (s *server) load() (config, error) {
+	var c config
+	b, err := os.ReadFile(s.file)
+	if err == nil {
+		if json.Unmarshal(b, &c) != nil {
+			return c, fmt.Errorf("the settings file %s is damaged. Correct it, or delete it and set the key again", s.file)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return c, fmt.Errorf("the settings file cannot be read: %w", err)
+	}
+	c.Key = strings.TrimSpace(c.Key)
+	if c.Words == nil {
+		c.Words = map[string]Word{}
+	}
+	return c, nil
 }
 
 func (s *server) key() string {
@@ -109,29 +133,71 @@ func (s *server) model() string {
 	return mono
 }
 
-// change edits the settings and saves them, readable only by this user.
+// change edits what the file holds now, saves it with access for this user only, and then uses it.
+// If anything fails, the running settings stay as they are.
 func (s *server) change(edit func(*config)) error {
+	s.saving.Lock()
+	defer s.saving.Unlock()
+	c, err := s.load()
+	if err != nil {
+		return err
+	}
+	edit(&c)
+	b, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(s.file)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, "config-*.tmp") // mode 0600
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if closed := f.Close(); err == nil {
+		err = closed
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), s.file)
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return err
+	}
+	s.mu.Lock()
+	s.cfg = c
+	s.mu.Unlock()
+	return nil
+}
+
+// words returns the dictionary. It is never changed in place.
+func (s *server) words() map[string]Word {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	edit(&s.cfg)
-	b, _ := json.MarshalIndent(s.cfg, "", "  ")
-	if err := os.MkdirAll(filepath.Dir(s.file), 0o700); err != nil {
-		return err
-	}
-	if err := os.WriteFile(s.file+".tmp", b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(s.file+".tmp", s.file)
+	return s.cfg.Words
+}
+
+func problemOf(err error) *apiError {
+	e := &apiError{500, "internal", "Something went wrong. The engine's log says more."}
+	errors.As(err, &e)
+	return e
+}
+
+func (s *server) setProblem(e *apiError) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.problem = e
 }
 
 // report remembers a problem for the settings page and opens that page.
 // The editor itself only says that playback failed, never why.
-func (s *server) report(err error) {
-	e := &apiError{500, "internal", err.Error()}
-	errors.As(err, &e)
-	log.Print("problem: ", e)
+func (s *server) report(err error) *apiError {
+	log.Print("problem: ", err)
+	e := problemOf(err)
 	s.mu.Lock()
-	s.problem, s.detail = e.code, e.detail
+	s.problem = e
 	open := s.browse != nil && time.Since(s.browseAt) > 30*time.Second
 	if open {
 		s.browseAt = time.Now()
@@ -140,6 +206,7 @@ func (s *server) report(err error) {
 	if open {
 		s.browse()
 	}
+	return e
 }
 
 func reply(w http.ResponseWriter, v any) {
@@ -154,7 +221,12 @@ func fail(w http.ResponseWriter, status int, detail string) {
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<30)).Decode(v); err != nil {
+	b, err := io.ReadAll(r.Body)
+	if large := (*http.MaxBytesError)(nil); errors.As(err, &large) {
+		fail(w, 413, "The request body is larger than 4 MiB.")
+		return false
+	}
+	if err != nil || json.Unmarshal(b, v) != nil {
 		fail(w, 422, "The request body is not valid JSON for this address.")
 		return false
 	}
@@ -165,11 +237,47 @@ func isLoopback(host string) bool {
 	return host == "localhost" || strings.HasSuffix(host, ".localhost") || net.ParseIP(host).IsLoopback()
 }
 
+// ownHost reports whether a request was sent to an address of this engine. A web page can point a name of
+// its own at 127.0.0.1, and the browser then takes the engine for a part of that page.
+func (s *server) ownHost(address string) bool {
+	host := address
+	if h, _, err := net.SplitHostPort(address); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
+	if ip := net.ParseIP(s.host); ip != nil && ip.IsUnspecified() && net.ParseIP(host) != nil {
+		return true // --host 0.0.0.0 stands for every address of this computer, but for no name
+	}
+	return isLoopback(host) || host != "" && host == strings.ToLower(s.host)
+}
+
+// trusted are the origins that may also change the settings and the dictionary: programs, which send no
+// origin, the editor, the engine's own page and what the user permitted.
+func (s *server) trusted(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	return origin == "" || origin == "app://." || origin == "http://"+r.Host || slices.Contains(s.origins, origin)
+}
+
 // allowed keeps web pages from spending the user's credits: only local apps may call from a browser.
-func (s *server) allowed(origin string) bool {
-	u, err := url.Parse(origin)
-	return origin == "" || origin == "app://." || slices.Contains(s.origins, origin) ||
-		(err == nil && (isLoopback(u.Hostname()) || strings.HasSuffix(u.Scheme, "-extension")))
+func (s *server) allowed(r *http.Request) bool {
+	u, err := url.Parse(r.Header.Get("Origin"))
+	return s.trusted(r) || (err == nil && (isLoopback(u.Hostname()) || strings.HasSuffix(u.Scheme, "-extension")))
+}
+
+// onlyTrusted guards a route that changes the settings or the dictionary.
+func (s *server) onlyTrusted(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.trusted(r) {
+			fail(w, 403, "This web page may not change the engine's settings or dictionary. Start it with --allow-origin to permit one.")
+			return
+		}
+		h(w, r)
+	}
+}
+
+// serve has no write timeout, because a long line can take minutes. The read timeout ends with the request body.
+func (s *server) serve(l net.Listener) error {
+	return (&http.Server{Handler: s.handler(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: bodyTime, IdleTimeout: 2 * time.Minute}).Serve(l)
 }
 
 func (s *server) handler() http.Handler {
@@ -220,16 +328,14 @@ func (s *server) handler() http.Handler {
 	m.HandleFunc("POST /synthesis", s.synthesis)
 
 	m.HandleFunc("GET /user_dict", func(w http.ResponseWriter, r *http.Request) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		reply(w, s.cfg.Words)
+		reply(w, s.words())
 	})
-	m.HandleFunc("POST /user_dict_word", s.putWord)
-	m.HandleFunc("PUT /user_dict_word/{id}", s.putWord)
-	m.HandleFunc("DELETE /user_dict_word/{id}", func(w http.ResponseWriter, r *http.Request) {
+	m.HandleFunc("POST /user_dict_word", s.onlyTrusted(s.putWord))
+	m.HandleFunc("PUT /user_dict_word/{id}", s.onlyTrusted(s.putWord))
+	m.HandleFunc("DELETE /user_dict_word/{id}", s.onlyTrusted(func(w http.ResponseWriter, r *http.Request) {
 		s.saved(w, s.change(func(c *config) { delete(c.Words, r.PathValue("id")) }))
-	})
-	m.HandleFunc("POST /import_user_dict", func(w http.ResponseWriter, r *http.Request) {
+	}))
+	m.HandleFunc("POST /import_user_dict", s.onlyTrusted(func(w http.ResponseWriter, r *http.Request) {
 		var words map[string]Word
 		if !readJSON(w, r, &words) {
 			return
@@ -241,18 +347,22 @@ func (s *server) handler() http.Handler {
 				}
 			}
 		}))
-	})
+	}))
 
 	m.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) { s.page(w, r, "") })
-	m.HandleFunc("POST /{$}", s.saveSettings)
+	m.HandleFunc("POST /{$}", s.onlyTrusted(s.saveSettings))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin := r.Header.Get("Origin")
-		if !s.allowed(origin) {
+		if !s.ownHost(r.Host) {
+			fail(w, 403, "Unknown host name. Use the engine's address, or start the engine with --host.")
+			return
+		}
+		if !s.allowed(r) {
 			fail(w, 403, "This web page may not use the engine. Start it with --allow-origin to permit one.")
 			return
 		}
-		if origin != "" {
+		r.Body = http.MaxBytesReader(w, r.Body, bodyLimit)
+		if origin := r.Header.Get("Origin"); origin != "" {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 		}
@@ -288,7 +398,8 @@ func manifest() map[string]any {
 		"入力した文章は音声生成のためaniwaffle.comに送信され、Aniwaffleのクレジットを使います。\n\n" +
 		"利用規約: https://aniwaffle.com/terms.html\n"
 	m["update_infos"] = []any{
-		map[string]any{"version": version, "descriptions": []string{"商用利用できるKohana、Miharu、Shihoを一覧の先頭に移動"}, "contributors": []string{}},
+		map[string]any{"version": version, "descriptions": []string{"Macで設定ページが開かない問題を修正", "[NASA]のような括弧付きの言葉を読み上げるように変更", "使えないボイスを一覧から除外", "設定の保存と通信をより安全に変更"}, "contributors": []string{}},
+		map[string]any{"version": "0.1.1", "descriptions": []string{"商用利用できるKohana、Miharu、Shihoを一覧の先頭に移動"}, "contributors": []string{}},
 		map[string]any{"version": "0.1.0", "descriptions": []string{"最初のバージョン"}, "contributors": []string{}},
 	}
 	m["dependency_licenses"] = []any{map[string]any{"name": "Go", "version": nil, "license": "BSD-3-Clause", "text": goLicense}}
@@ -300,7 +411,7 @@ func (s *server) speakers(w http.ResponseWriter, r *http.Request) {
 		s.onSpeakers()
 	}
 	out := []any{}
-	for _, v := range s.list(false) {
+	for _, v := range s.list(r.Context(), false) {
 		list := []any{}
 		for i := range v.styleCount() {
 			list = append(list, map[string]any{"name": styles[i].name, "id": v.styleBase() + i, "type": "talk"})
@@ -312,7 +423,7 @@ func (s *server) speakers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) speakerInfo(w http.ResponseWriter, r *http.Request) {
-	for _, v := range s.list(false) {
+	for _, v := range s.list(r.Context(), false) {
 		if v.uuid() != r.FormValue("speaker_uuid") {
 			continue
 		}
@@ -336,7 +447,7 @@ func (s *server) requestedStyle(w http.ResponseWriter, r *http.Request) (Voice, 
 	id, err := strconv.Atoi(r.FormValue("speaker"))
 	v, tag, ok := Voice{}, "", false
 	if err == nil {
-		v, tag, ok = s.style(id)
+		v, tag, ok = s.style(r.Context(), id)
 	}
 	if !ok {
 		fail(w, 422, "Unknown speaker. GET /speakers lists the style IDs.")
@@ -352,9 +463,17 @@ func (s *server) phrases(w http.ResponseWriter, r *http.Request) ([]Phrase, bool
 		fail(w, 422, "text is missing.")
 		return nil, false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return phrases(applyDictionary(r.FormValue("text"), s.cfg.Words)), true
+	text, ok := applyDictionary(r.FormValue("text"), s.words())
+	if !ok {
+		s.tooLong(w)
+		return nil, false
+	}
+	return phrases(text), true
+}
+
+func (s *server) tooLong(w http.ResponseWriter) {
+	e := s.report(&apiError{422, "line_too_long", fmt.Sprintf("A line can have at most %d characters after the dictionary was applied. Split the line.", textLimit)})
+	fail(w, e.status, e.Error())
 }
 
 func (s *server) synthesis(w http.ResponseWriter, r *http.Request) {
@@ -378,19 +497,23 @@ func (s *server) synthesis(w http.ResponseWriter, r *http.Request) {
 		rate = q.OutputSamplingRate
 	}
 	audio := wave{rate: rate, channels: 1}
-	if text := speechText(q.text(), tag); speakable(text) {
-		pcm, err := s.api.speech(text, voice.ID, s.model(), rate)
+	text := speechText(q.text(), tag)
+	if characters(text) > textLimit {
+		s.tooLong(w)
+		return
+	}
+	if speakable(text) {
+		pcm, err := s.api.speech(r.Context(), text, voice.ID, s.model(), rate)
+		if r.Context().Err() != nil {
+			return // nobody is there to read the answer
+		}
 		if err != nil {
-			s.report(err)
-			e := &apiError{500, "internal", "Something went wrong."}
-			errors.As(err, &e)
+			e := s.report(err)
 			fail(w, e.status, e.Error())
 			return
 		}
 		audio.samples = pcmSamples(pcm)
-		s.mu.Lock()
-		s.problem, s.detail = "", ""
-		s.mu.Unlock()
+		s.setProblem(nil)
 	}
 	channels := 1
 	if q.OutputStereo {
@@ -403,7 +526,7 @@ func (s *server) synthesis(w http.ResponseWriter, r *http.Request) {
 func (s *server) saved(w http.ResponseWriter, err error) {
 	if err != nil {
 		log.Print("could not save the settings: ", err)
-		fail(w, 500, "The settings could not be saved.")
+		fail(w, 500, "The change was not saved: "+err.Error())
 		return
 	}
 	w.WriteHeader(204)
@@ -446,7 +569,11 @@ var page = template.Must(template.New("page").Parse(pageHTML))
 
 func (s *server) page(w http.ResponseWriter, r *http.Request, notice string) {
 	s.mu.Lock()
-	data := map[string]any{"Notice": notice, "Problem": s.problem, "Detail": s.detail, "Flash": s.cfg.Model == flash,
+	problem := s.problem
+	if problem == nil {
+		problem = &apiError{}
+	}
+	data := map[string]any{"Notice": notice, "Problem": problem.code, "Status": problem.status, "Detail": problem.detail, "Flash": s.cfg.Model == flash,
 		"HasKey": s.envKey != "" || s.cfg.Key != "", "FromEnv": s.envKey != "", "URL": "http://" + r.Host}
 	s.mu.Unlock()
 	data["Ja"] = strings.HasPrefix(r.Header.Get("Accept-Language"), "ja") || strings.Contains(r.URL.RawQuery, "ja")
@@ -462,11 +589,7 @@ func (s *server) saveSettings(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimSpace(r.PostFormValue("key"))
 	if key != "" {
 		if _, err := s.api.voices(r.Context(), key); err != nil {
-			e := &apiError{500, "internal", err.Error()}
-			errors.As(err, &e)
-			s.mu.Lock()
-			s.problem, s.detail = e.code, e.detail
-			s.mu.Unlock()
+			s.setProblem(problemOf(err))
 			s.page(w, r, "")
 			return
 		}
@@ -481,13 +604,12 @@ func (s *server) saveSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	})
 	if err != nil {
-		s.report(err)
+		log.Print("could not save the settings: ", err)
+		s.setProblem(&apiError{500, "not_saved", err.Error()})
 		s.page(w, r, "")
 		return
 	}
-	s.mu.Lock()
-	s.problem, s.detail = "", ""
-	s.mu.Unlock()
-	s.list(true)
+	s.setProblem(nil)
+	s.list(r.Context(), true)
 	s.page(w, r, "saved")
 }

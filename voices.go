@@ -24,6 +24,13 @@ type Voice struct {
 	Name          string   `json:"name"`
 	Capabilities  []string `json:"capabilities"`
 	CommercialUse string   `json:"commercial_use"`
+	OutputFormats []string `json:"output_formats"` // nil if the API does not say
+}
+
+// speaks reports whether the voice can be used here. The list also holds voices of other suppliers. They
+// refuse Waffle models, and they lack a format this engine asks for.
+func (v Voice) speaks() bool {
+	return v.OutputFormats == nil || slices.Contains(v.OutputFormats, "pcm_24000") && slices.Contains(v.OutputFormats, "pcm_48000")
 }
 
 // The built-in voices, so the editor can start before a key is set.
@@ -109,28 +116,58 @@ func (v Voice) place() int {
 	return 4
 }
 
-// list returns the voices in the order of place.
-func (s *server) list(refresh bool) []Voice {
+// voiceFetch is one request for the voice list. Everyone who needs the list meanwhile waits for it.
+type voiceFetch struct {
+	key  string
+	done chan struct{}
+}
+
+// list returns the voices in the order of place. voiceMu is never held while the network is used.
+func (s *server) list(ctx context.Context, refresh bool) []Voice {
+	key := s.key()
+	s.voiceMu.Lock()
+	if key == "" || !refresh && time.Since(s.voicesAt) <= time.Minute {
+		defer s.voiceMu.Unlock()
+		return s.voices
+	}
+	f := s.fetch
+	if f == nil || f.key != key {
+		f = &voiceFetch{key, make(chan struct{})}
+		s.fetch = f
+		go func() {
+			defer close(f.done)
+			v, err := s.api.voices(context.Background(), key)
+			slices.SortStableFunc(v, func(a, b Voice) int { return a.place() - b.place() })
+			if err != nil {
+				log.Print("using the last known voice list: ", err)
+			}
+			s.voiceMu.Lock()
+			defer s.voiceMu.Unlock()
+			if s.fetch != f { // the key was changed meanwhile
+				return
+			}
+			s.fetch, s.voicesAt = nil, time.Now()
+			if err == nil {
+				s.voices = v
+			}
+		}()
+	}
+	s.voiceMu.Unlock()
+	select {
+	case <-f.done:
+	case <-ctx.Done():
+	}
 	s.voiceMu.Lock()
 	defer s.voiceMu.Unlock()
-	if key := s.key(); key != "" && (refresh || time.Since(s.voicesAt) > time.Minute) {
-		if v, err := s.api.voices(context.Background(), key); err != nil {
-			log.Print("using the last known voice list: ", err)
-		} else {
-			slices.SortStableFunc(v, func(a, b Voice) int { return a.place() - b.place() })
-			s.voices = v
-		}
-		s.voicesAt = time.Now()
-	}
 	return s.voices
 }
 
 // style asks the API for the voices only if the ID is unknown, so a known voice speaks without waiting for the list.
-func (s *server) style(id int) (v Voice, tag string, ok bool) {
+func (s *server) style(ctx context.Context, id int) (v Voice, tag string, ok bool) {
 	s.voiceMu.Lock()
 	known := s.voices
 	s.voiceMu.Unlock()
-	for _, voices := range []func() []Voice{func() []Voice { return known }, func() []Voice { return s.list(true) }} {
+	for _, voices := range []func() []Voice{func() []Voice { return known }, func() []Voice { return s.list(ctx, true) }} {
 		for _, v := range voices() {
 			if n := id - v.styleBase(); n >= 0 && n < v.styleCount() {
 				return v, styles[n].tag, true

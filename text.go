@@ -1,10 +1,12 @@
 package main
 
 import (
+	"cmp"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf16"
 )
 
 // The editor asks for an AudioQuery and later sends back only that query, never the text.
@@ -43,15 +45,37 @@ type AudioQuery struct {
 	Kana               string   `json:"kana"`
 }
 
-const tagPattern = `</?[A-Za-z][A-Za-z:_-]*>|\[[A-Za-z][A-Za-z:_-]*\]`
+const textLimit = 20000 // characters the API takes in one request
+
+// The tags of the Waffle models, from packages/schema/src/waffle-tts-tags.ts of Aniwaffle. A pair wraps
+// words in angle brackets, a sound stands alone in square brackets. Everything else in brackets is text.
+const (
+	pairPattern  = `</?(?:happy|sad|angry|afraid|disgusted|surprised|embarrassed|aroused|whispering|shouting|center|(?:left|right):(?:near|far))>`
+	soundPattern = `\[(?:sighing|gasping|panting|sniffing|laughing|groaning|crying|coughing|licking)\]`
+	escPattern   = `\\[\[<\\]` // \[ \< and \\ are how a user writes the plain character
+)
 
 var (
-	tagRE     = regexp.MustCompile(tagPattern)
-	pairedRE  = regexp.MustCompile(`</?[A-Za-z][A-Za-z:_-]*>`)
-	tokenRE   = regexp.MustCompile(`(?s)\\[\[<\\]|` + tagPattern + `|[A-Za-z0-9]+(?:['’.,-][A-Za-z0-9]+)*|\s+|.`)
+	controlRE = regexp.MustCompile(escPattern + `|` + pairPattern + `|` + soundPattern)
+	literalRE = regexp.MustCompile(escPattern + `|` + pairPattern + `|` + soundPattern + `|[\[<\\]`)
+	tokenRE   = regexp.MustCompile(`(?s)` + escPattern + `|` + pairPattern + `|` + soundPattern + `|[A-Za-z0-9]+(?:['’.,-][A-Za-z0-9]+)*|\s+|.`)
 	breakRE   = regexp.MustCompile(`\s*[\n\v\f\r\x{85}\x{2028}\x{2029}]\s*`)
-	literalRE = regexp.MustCompile(`(?s)\\[\[<\\]|` + tagPattern + `|.`)
 )
+
+// isTag tells a tag from the other pieces that the patterns above find: escapes, words and single characters.
+func isTag(token string) bool { return len(token) > 2 && (token[0] == '<' || token[0] == '[') }
+
+func hasTag(text string, kind byte) bool {
+	return slices.ContainsFunc(controlRE.FindAllString(text, -1), func(t string) bool { return isTag(t) && t[0] == kind })
+}
+
+// characters counts like the API, which takes an emoji for two.
+func characters(text string) (n int) {
+	for _, r := range text {
+		n += utf16.RuneLen(r)
+	}
+	return n
+}
 
 const vowelRows = "aあかさたなはまやらわがざだばぱぁゃゎアカサタナハマヤラワガザダバパァャヮ" +
 	"\x00iいきしちにひみりぎじぢびぴぃイキシチニヒミリギジヂビピィ" +
@@ -97,7 +121,7 @@ func phrases(text string) []Phrase {
 	for _, tok := range tokenRE.FindAllString(text, -1) {
 		r := []rune(tok)[0]
 		n := len(cur.Moras)
-		isTag := tagRE.MatchString(tok)
+		tag := isTag(tok)
 		closing := strings.HasPrefix(tok, "</")
 		switch {
 		case (unicode.IsSpace(r) || joinsPrevious(r)) && n > 0:
@@ -116,12 +140,12 @@ func phrases(text string) []Phrase {
 			ended = true
 		default:
 			isHira := unicode.Is(unicode.Hiragana, r)
-			if ended || (hiragana && !isHira && r != 'ー' && !isTag && unicode.IsLetter(r) && n >= 3) {
+			if ended || (hiragana && !isHira && r != 'ー' && !tag && unicode.IsLetter(r) && n >= 3) {
 				flush()
 			}
 			hiragana = isHira
 			switch {
-			case isTag:
+			case tag:
 				add(tok, "pau", 0, 0)
 			case r == 'ー':
 				add(tok, vowel, 0.13, 5.5)
@@ -153,18 +177,18 @@ func (q AudioQuery) text() string {
 	return b.String()
 }
 
-// speechText turns the editor's line into what the API receives. Tags pass through untouched.
-// A bracket that is not shaped like a tag, such as [笑] or <3, is escaped so it cannot break the line.
+// speechText turns the editor's line into what the API receives. Waffle's tags stay. Any other [, < or \
+// is escaped, so that "[NASA]" is spoken instead of being refused as an unknown tag.
 func speechText(text, tag string) string {
 	text = strings.TrimSpace(breakRE.ReplaceAllString(text, " ")) // a line break can be spoken as an extra sound
 	text = literalRE.ReplaceAllStringFunc(text, func(t string) string {
-		if t == "[" || t == "<" || t == `\` {
+		if len(t) == 1 {
 			return `\` + t
 		}
 		return t
 	})
-	// The style adds one tag around the line. A line with its own tags is left as written.
-	if tag != "" && !pairedRE.MatchString(text) && speakable(text) {
+	// The style adds one tag around the line. A line with its own paired tags is left as written.
+	if tag != "" && !hasTag(text, '<') && speakable(text) {
 		return "<" + tag + ">" + text + "</" + tag + ">"
 	}
 	return text
@@ -172,7 +196,7 @@ func speechText(text, tag string) string {
 
 // speakable reports whether a line has anything to say, so "……" does not cost a request.
 func speakable(text string) bool {
-	return tagRE.MatchString(text) || strings.ContainsFunc(text, func(r rune) bool {
+	return hasTag(text, '<') || hasTag(text, '[') || strings.ContainsFunc(text, func(r rune) bool {
 		return unicode.IsLetter(r) || unicode.IsNumber(r)
 	})
 }
@@ -186,49 +210,52 @@ func fullWidth(s string) string {
 	}, s)
 }
 
-// applyDictionary replaces each registered word with its reading, longest word first, outside tags.
-func applyDictionary(text string, words map[string]Word) string {
-	list := make([]Word, 0, len(words))
-	for _, w := range words {
-		if w.Surface != "" && w.Pronunciation != "" {
-			list = append(list, w)
+// applyDictionary replaces each registered word with its reading, outside tags. Of several words at one
+// place the longest wins, then the one with the higher priority, then the lower ID. ok is false when the
+// result is longer than a line may be, which short text with long readings can become.
+func applyDictionary(text string, words map[string]Word) (result string, ok bool) {
+	type entry struct {
+		id, reading string
+		surface     []rune
+		priority    int
+	}
+	byStart := map[rune][]entry{}
+	for id, w := range words {
+		if s := []rune(fullWidth(w.Surface)); len(s) > 0 && w.Pronunciation != "" {
+			byStart[s[0]] = append(byStart[s[0]], entry{id, w.Pronunciation, s, w.Priority})
 		}
 	}
-	if len(list) == 0 {
-		return text
+	for _, list := range byStart {
+		slices.SortFunc(list, func(a, b entry) int {
+			return cmp.Or(len(b.surface)-len(a.surface), cmp.Compare(b.priority, a.priority), strings.Compare(a.id, b.id))
+		})
 	}
-	sort.Slice(list, func(i, j int) bool {
-		if len(list[i].Surface) != len(list[j].Surface) {
-			return len(list[i].Surface) > len(list[j].Surface)
-		}
-		return list[i].Surface < list[j].Surface
-	})
-	replace := func(plain string) string {
+	var out strings.Builder
+	replace := func(plain string) {
 		src := []rune(plain)
 		wide := []rune(fullWidth(plain)) // same length as src
-		var b strings.Builder
 	next:
-		for i := 0; i < len(src); {
-			for _, w := range list {
-				s := []rune(fullWidth(w.Surface))
-				if i+len(s) <= len(wide) && string(wide[i:i+len(s)]) == string(s) {
-					b.WriteString(w.Pronunciation)
-					i += len(s)
+		for i := 0; i < len(src) && out.Len() <= 4*textLimit; { // no character has more than 4 bytes
+			for _, e := range byStart[wide[i]] {
+				if i+len(e.surface) <= len(wide) && slices.Equal(wide[i:i+len(e.surface)], e.surface) {
+					out.WriteString(e.reading)
+					i += len(e.surface)
 					continue next
 				}
 			}
-			b.WriteRune(src[i])
+			out.WriteRune(src[i])
 			i++
 		}
-		return b.String()
 	}
-	var b strings.Builder
 	last := 0
-	for _, m := range tagRE.FindAllStringIndex(text, -1) {
-		b.WriteString(replace(text[last:m[0]]))
-		b.WriteString(text[m[0]:m[1]])
+	for _, m := range controlRE.FindAllStringIndex(text, -1) {
+		if !isTag(text[m[0]:m[1]]) {
+			continue
+		}
+		replace(text[last:m[0]])
+		out.WriteString(text[m[0]:m[1]])
 		last = m[1]
 	}
-	b.WriteString(replace(text[last:]))
-	return b.String()
+	replace(text[last:])
+	return out.String(), characters(out.String()) <= textLimit
 }

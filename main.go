@@ -6,7 +6,6 @@ import (
 	"flag"
 	"log"
 	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,17 +16,22 @@ import (
 	"time"
 )
 
+// browserCommand gives the command that opens a page. On Linux the helper can become the browser itself,
+// so a shell starts it in the background and exits.
+func browserCommand(system, url string) (name string, args []string) {
+	switch system {
+	case "windows":
+		return "rundll32", []string{"url.dll,FileProtocolHandler", url}
+	case "darwin":
+		return "open", []string{url}
+	}
+	return "sh", []string{"-c", `command -v xdg-open >/dev/null && { xdg-open "$1" & }`, "sh", url}
+}
+
 // openBrowser starts the browser so that it outlives the engine. The editor stops an engine by killing
 // it and all its descendants. On Windows and macOS the helper hands the page over and exits at once.
-// On Linux the helper can become the browser itself, so a shell starts it in the background and exits.
 func openBrowser(url string) {
-	name, args := "sh", []string{"-c", `command -v xdg-open >/dev/null && { xdg-open "$1" & }`, "sh", url}
-	switch runtime.GOOS {
-	case "windows":
-		name, args = "rundll32", []string{"url.dll,FileProtocolHandler", url}
-	case "darwin":
-		name = "open"
-	}
+	name, args := browserCommand(runtime.GOOS, url)
 	cmd := exec.Command(name, args...)
 	cmd.Dir, _ = os.UserHomeDir() // not the engine's own folder, which the editor must be able to replace
 	cmd.SysProcAttr = ownSession
@@ -57,11 +61,16 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	s := newServer("https://aniwaffle.com", filepath.Join(configDir, "aniwaffle-engine"),
-		filepath.Join(cacheDir, "aniwaffle-engine"), strings.TrimSpace(os.Getenv("ANIWAFFLE_API_KEY")))
-	s.trace = *trace
-	if *origins != "" {
-		s.origins = strings.Split(*origins, ",")
+	s, err := newServer("https://aniwaffle.com", filepath.Join(configDir, "aniwaffle-engine"),
+		filepath.Join(cacheDir, "aniwaffle-engine"), os.Getenv("ANIWAFFLE_API_KEY"))
+	if err != nil {
+		log.Fatal("The engine stops: ", err)
+	}
+	s.trace, s.host = *trace, *host
+	for origin := range strings.SplitSeq(*origins, ",") {
+		if origin = strings.TrimSpace(origin); origin != "" {
+			s.origins = append(s.origins, origin)
+		}
 	}
 	listener, err := net.Listen("tcp", net.JoinHostPort(*host, strconv.Itoa(*port)))
 	if err != nil {
@@ -87,5 +96,5 @@ func main() {
 			ask()
 		}
 	}
-	log.Fatal(http.Serve(listener, s.handler()))
+	log.Fatal(s.serve(listener))
 }

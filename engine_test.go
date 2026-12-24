@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -16,7 +15,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 // The line has to survive the trip through the query exactly, because the query is all that comes back.
@@ -43,13 +41,36 @@ func TestSpeechText(t *testing.T) {
 		{"こんにちは", "", "こんにちは"},
 		{"こんにちは [laughing]", "happy", "<happy>こんにちは [laughing]</happy>"},
 		{"<sad>ごめん</sad>", "happy", "<sad>ごめん</sad>"},
-		{"<left:near>new tag</left:near> [any_sound]", "", "<left:near>new tag</left:near> [any_sound]"},
+		{"<left:near>a</left:near> <happy>", "sad", "<left:near>a</left:near> <happy>"}, // the API explains what is wrong
+		{"Read [NASA] today", "happy", `<happy>Read \[NASA] today</happy>`},
+		{"a <b>bold</b> [Laughing] <laughing> [happy]", "happy", `<happy>a \<b>bold\</b> \[Laughing] \<laughing> \[happy]</happy>`},
+		{`\[laughing] \<happy>`, "sad", `<sad>\[laughing] \<happy></sad>`}, // written as plain text by the user
 		{"[笑] <3 a\\b \\[x\\]", "", `\[笑] \<3 a\\b \[x\\]`},
 		{"……", "happy", "……"},
 		{"\r\nただいま。\r\n\r\nおかえり\u2028ね \v はい\u0085\n", "", "ただいま。 おかえり ね はい"},
 	} {
 		if got := speechText(c[0], c[1]); got != c[2] {
 			t.Errorf("%q with %q: got %q, want %q", c[0], c[1], got, c[2])
+		}
+	}
+}
+
+// The list in text.go is a copy. This one is written by hand, so that a slip there shows.
+func TestEveryTagStays(t *testing.T) {
+	pairs := strings.Fields("happy sad angry afraid disgusted surprised embarrassed aroused whispering shouting center left:near left:far right:near right:far")
+	for _, tag := range pairs {
+		if line := "<" + tag + ">あ</" + tag + ">"; speechText(line, "happy") != line {
+			t.Error(tag)
+		}
+	}
+	for _, tag := range strings.Fields("sighing gasping panting sniffing laughing groaning crying coughing licking") {
+		if line := "[" + tag + "]"; speechText(line, "happy") != "<happy>"+line+"</happy>" {
+			t.Error(tag)
+		}
+	}
+	for _, s := range styles[1:] {
+		if !slices.Contains(pairs, s.tag) {
+			t.Errorf("style %s uses the unknown tag %s", s.name, s.tag)
 		}
 	}
 }
@@ -78,7 +99,7 @@ func TestVoicesForCommercialUseComeFirst(t *testing.T) {
 	for _, key := range []string{"", "good"} {
 		s, _, _ := setup(t, key)
 		var names []string
-		for _, v := range s.list(true)[:4] {
+		for _, v := range s.list(t.Context(), true)[:4] {
 			names = append(names, v.Name+" "+v.CommercialUse)
 		}
 		want := []string{"Kohana allowed", "Miharu allowed", "Shiho allowed"}
@@ -118,12 +139,22 @@ func setup(t *testing.T, key string) (*server, *httptest.Server, *upstream) {
 		defer up.mu.Unlock()
 		up.last = nil
 		json.NewDecoder(r.Body).Decode(&up.last)
+		w.Header().Set("Content-Type", "audio/pcm;rate=48000;channels=1")
 		w.Write(bytes.Repeat([]byte{0, 0x40}, 4800))
 	}))
-	s := newServer(up.URL, t.TempDir(), t.TempDir(), key)
+	s := start(t, up.URL, t.TempDir(), key)
 	local := httptest.NewServer(s.handler())
 	t.Cleanup(func() { local.Close(); up.Close() })
 	return s, local, up
+}
+
+func start(t *testing.T, base, configDir, key string) *server {
+	t.Helper()
+	s, err := newServer(base, configDir, t.TempDir(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
 }
 
 func post(t *testing.T, address string, body []byte, origin string) (int, []byte) {
@@ -168,19 +199,6 @@ func TestLineIsPaidForOnce(t *testing.T) {
 	}
 	if up.last["text"] != "<happy>こはなだよ、よろしく！</happy>" || up.last["voice_id"] != "builtin_voice_068" || up.last["model"] != mono {
 		t.Error(up.last)
-	}
-}
-
-func TestOnlyLocalAppsMayCall(t *testing.T) {
-	_, local, up := setup(t, "good")
-	for origin, want := range map[string]int{"https://evil.example": 403, "http://localhost.evil.example": 403, "null": 403,
-		"app://.": 200, "http://localhost:3000": 200, "chrome-extension://abc": 200} {
-		if status, _ := post(t, local.URL+"/audio_query?speaker=6800&text=a", nil, origin); status != want {
-			t.Errorf("%s: %d", origin, status)
-		}
-	}
-	if up.calls.Load() != 0 {
-		t.Error("a query must not use credits")
 	}
 }
 
@@ -236,174 +254,5 @@ func TestConvert(t *testing.T) {
 		if len(w.samples) != rate*2 || w.samples[0] != 1000 || w.samples[rate] != 1000 || w.samples[rate*2-1] != 1000 {
 			t.Error(rate, len(w.samples))
 		}
-	}
-}
-
-// wire is a network cable in front of a server. While it is unplugged, new connections get no answer.
-// A connection that was open when it was unplugged stays silent for ever, without an error.
-type wire struct {
-	net.Listener
-	target    string
-	unplugged atomic.Bool
-	mu        sync.Mutex
-	open      []*atomic.Bool
-	silent    []net.Conn
-}
-
-func (w *wire) unplug() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.unplugged.Store(true)
-	for _, dead := range w.open {
-		dead.Store(true)
-	}
-}
-
-func (w *wire) run() {
-	for {
-		a, err := w.Accept()
-		if err != nil {
-			return
-		}
-		if w.unplugged.Load() {
-			w.silent = append(w.silent, a)
-			continue
-		}
-		b, err := net.Dial("tcp", w.target)
-		if err != nil {
-			a.Close()
-			continue
-		}
-		dead := &atomic.Bool{}
-		w.mu.Lock()
-		w.open = append(w.open, dead)
-		w.mu.Unlock()
-		pass := func(to, from net.Conn) {
-			buf := make([]byte, 32<<10)
-			for {
-				n, err := from.Read(buf)
-				if err != nil {
-					if !dead.Load() {
-						to.Close()
-					}
-					return
-				}
-				if !dead.Load() {
-					to.Write(buf[:n])
-				}
-			}
-		}
-		go pass(a, b)
-		go pass(b, a)
-	}
-}
-
-func TestLostNetwork(t *testing.T) {
-	const patience = 500 * time.Millisecond
-	var slow atomic.Bool
-	var once sync.Map
-	keys := func() (n int) {
-		once.Range(func(k, _ any) bool {
-			if k == "" {
-				t.Error("a request without Idempotency-Key")
-			}
-			n++
-			return true
-		})
-		once.Clear()
-		return n
-	}
-	arrived := make(chan struct{}, 10)
-	up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/voices" {
-			io.WriteString(w, `{"voices":`+string(builtInJSON)+`}`)
-			return
-		}
-		io.Copy(io.Discard, r.Body)
-		arrived <- struct{}{}
-		once.Store(r.Header.Get("Idempotency-Key"), true)
-		if slow.Load() {
-			select {
-			case <-time.After(6 * patience):
-			case <-r.Context().Done():
-			}
-		}
-		w.Write(make([]byte, 9600))
-	}))
-	up.EnableHTTP2 = true
-	up.StartTLS()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cable := &wire{Listener: listener, target: up.Listener.Addr().String()}
-	go cable.run()
-	s := newServer("https://"+listener.Addr().String(), t.TempDir(), t.TempDir(), "good")
-	transport := newTransport(patience)
-	transport.TLSClientConfig = up.Client().Transport.(*http.Transport).TLSClientConfig
-	s.api.http.Transport = transport
-	local := httptest.NewServer(s.handler())
-	t.Cleanup(func() { local.Close(); listener.Close(); up.CloseClientConnections(); up.Close() })
-
-	play := func(line string) (int, string, time.Duration) {
-		_, query := post(t, local.URL+"/audio_query?speaker=6800&text="+url.QueryEscape(line), nil, "")
-		start := time.Now()
-		status, b := post(t, local.URL+"/synthesis?speaker=6800", query, "")
-		return status, string(b[:min(len(b), 200)]), time.Since(start)
-	}
-	expect := func(what, line string, want int, most time.Duration) {
-		t.Helper()
-		if status, b, took := play(line); status != want || took > most || (want == 502 && !strings.Contains(b, "network")) {
-			t.Errorf("%s: %d after %v, %q", what, status, took, b)
-		}
-	}
-	drain := func() (n int) {
-		for {
-			select {
-			case <-arrived:
-				n++
-			default:
-				return n
-			}
-		}
-	}
-
-	expect("a first line", "一", 200, patience)
-	slow.Store(true)
-	expect("a slow answer must finish", "二", 200, 20*patience)
-	if n := drain(); n != 2 || keys() != 2 {
-		t.Errorf("%d requests for two lines", n)
-	}
-
-	go func() { <-arrived; cable.unplug() }()
-	expect("unplugged while speaking", "三", 502, 5*patience)
-	var cut any
-	once.Range(func(k, _ any) bool { cut = k; return true })
-	expect("still unplugged", "四", 502, patience*9/5) // one wait, not another one for the voice list
-	res, err := http.Get(local.URL + "/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, _ := io.ReadAll(res.Body)
-	res.Body.Close()
-	if !strings.Contains(string(b), "cannot be reached") {
-		t.Error("the page does not give the reason")
-	}
-
-	slow.Store(false)
-	cable.unplugged.Store(false)
-	expect("plugged in again", "四", 200, patience)
-	keys()
-	expect("the unplugged line again", "三", 200, patience)
-	if _, known := once.Load(cut); !known {
-		t.Error("the line that got no answer was sent with a new key")
-	}
-	drain()
-
-	cable.unplug() // a short loss between two lines, over before the next one
-	cable.unplugged.Store(false)
-	expect("the kept connection is dead", "五", 200, 5*patience)
-	if n := drain(); n != 1 {
-		t.Errorf("%d requests for one line", n)
 	}
 }

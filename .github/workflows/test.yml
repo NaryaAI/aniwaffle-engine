@@ -22,7 +22,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - run: go test ./...
+      - run: go test -race ./...
       - run: ./build.sh
       - name: Start the package the way the editor does
         run: node start_test.mjs dist/${{ matrix.package }}
