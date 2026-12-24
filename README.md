@@ -6,15 +6,15 @@ This is an unofficial, independent program. It is not made, approved or supporte
 
 ## Run
 
-Install the `.vvpp` package in the editor, or start the program on its own:
+Install the `.vvpp` package in the editor. To run the program on its own, rename the package to `.zip`, unpack it and start `aniwaffle-engine` (on Windows `aniwaffle-engine.exe`; on Linux and macOS it may need `chmod +x` first):
 
 ```bash
 ./aniwaffle-engine
 ```
 
-It listens on `http://127.0.0.1:50062`. If no API key is set, it opens a settings page there. The log names the address.
+It listens on `http://127.0.0.1:50062`. If no API key is set, it tries to open a settings page there. If that port is taken, the editor picks another one, while the program on its own stops with an error. The log line "Aniwaffle Engine … is ready at" names the address. In the editor, **ヘルプ** › **お問い合わせ** › **ログフォルダを開く** leads to the log.
 
-The packages are not signed by Microsoft's or Apple's programs for known publishers, so Windows or macOS may warn about the program or block it.
+The packages are not signed, so Windows or macOS may warn about the program or block it.
 
 | Option | Use |
 | --- | --- |
@@ -22,11 +22,11 @@ The packages are not signed by Microsoft's or Apple's programs for known publish
 | `--host 127.0.0.1` | Another address. Anyone who can reach it can spend your credits. Requests must use this address or a loopback address as host name. With `0.0.0.0` they can use any IP address of the computer, but no other name. |
 | `--allow-origin https://example.com` | Let a web page use the engine, including its settings and dictionary. Separate several with commas. |
 | `--no-browser` | Never open the settings page by itself |
-| `--trace` | Log the path of each accepted request |
+| `--trace` | Log the method and path of each request that passes the checks for host and origin |
 
-`ANIWAFFLE_API_KEY` in the environment takes priority over a saved key.
+`ANIWAFFLE_API_KEY` in the environment takes priority over a saved key. A key with a space or line break in it is refused, not corrected.
 
-Each request to Aniwaffle names the tool and its version in the header `X-Aniwaffle-Client: voicevox/0.1.2`.
+Each request to Aniwaffle names the tool and its version in the header `X-Aniwaffle-Client: voicevox/0.1.3`.
 
 ## Who can use it
 
@@ -43,7 +43,7 @@ The engine has no login, like VOICEVOX's own engine. While it runs, every progra
 | From the client | What happens |
 | --- | --- |
 | Text | Spoken as written. A line break is sent as a space. |
-| [Tags of Waffle](https://aniwaffle.com/docs/emotion-tags) | Passed on. Anything else in brackets is text and is spoken, for example `[NASA]`. A pair that is not closed is refused by the API. |
+| [Tags of Waffle](https://aniwaffle.com/docs/emotion-tags) | Passed on. Anything else in brackets is text and is spoken, for example `[NASA]`. A pair that is not closed is refused by the API. With **メモ機能** on, the editor removes everything in square brackets before the engine sees it. |
 | Reading of a phrase, phrase deletion, reading dictionary | Used. The dictionary is a plain replacement of the word by its reading. The longest word wins, then the higher priority. |
 | Style | Puts one tag around the line, unless the line has a paired tag of its own |
 | Volume, silence before and after, sampling rate, stereo | Used. Stereo is the same sound on both sides. |
@@ -58,20 +58,22 @@ Voices of other suppliers in your workspace are not listed, because they cannot 
 
 ## Credits and network
 
-Playing or exporting a line uses no credits while its recording is in the cache. A changed text, reading, style, voice, model or source sampling rate (24, 44.1 or 48 kHz) makes a new recording and costs credits again. So does a line whose recording was deleted, could not be saved or gave way to newer ones.
+A new recording is made when the final text (after dictionary, reading and style), the voice, the model or the source sampling rate (24, 44.1 or 48 kHz) is new. A repeat uses no credits while the recording is in the cache. Recordings that were deleted, could not be saved or gave way to newer ones are made again.
 
-Without a network a request usually fails with status 502 within about 9 seconds. One attempt may take up to 3 minutes, and waiting for other lines or retries comes on top. If the result of a request is unknown, for example after a lost connection, the next play asks for the same result with the same `Idempotency-Key`. The engine forgets it when it stops, and the API keeps results for 24 hours. After that, playing the line again can cost credits a second time.
+The editor keeps recordings of its own while a project is open and may play one without asking the engine. After changing the model, save the project and open it again.
+
+Without a network a request usually fails with status 502 within about 9 seconds. One attempt may take up to 3 minutes, and waiting for other lines or retries comes on top. If the result of a request is unknown, for example after a lost connection, or the limit for requests was reached (429), every retry and the next play use the same `Idempotency-Key`, so the line is charged once. If the API no longer has the result (410), the engine stops and says that the line may already have been charged. Only the next play makes a new recording, which can cost credits a second time. So can playing the line after the engine was restarted, because it forgets the keys then.
 
 If you stop waiting for a line, the engine sends nothing more for it. What was already sent may still be charged.
 
 ## Commercial use
 
-What you generate on the Free plan is for personal use only. That does not change when you upgrade: delete the cache, then play the line again to make a new recording on the paid plan. Among the built-in voices, only Kohana, Miharu and Shiho may be used commercially, and only when generated on a paid plan.
+What you generate on the Free plan is for personal use only. That does not change when you upgrade: delete the recordings (see below), then play the line again to make a new one on the paid plan. Among the built-in voices, only Kohana, Miharu and Shiho may be used commercially, and only when generated on a paid plan.
 
 ## Files
 
 - Settings, with the API key as plain text: `aniwaffle-engine/config.json` in your user configuration folder (`%AppData%`, `~/Library/Application Support`, or `$XDG_CONFIG_HOME`, normally `~/.config`). On Linux and macOS the file is created readable only by you. On Windows it has the permissions of that folder. To remove the key, stop the engine first and then delete the file. This also deletes the dictionary.
-- Recordings, up to about 500 MB: `aniwaffle-engine` in your user cache folder (`%LocalAppData%`, `~/Library/Caches`, or `$XDG_CACHE_HOME`, normally `~/.cache`). Delete the folder to get new takes.
+- Recordings, up to about 500 MB: `aniwaffle-engine` in your user cache folder (`%LocalAppData%`, `~/Library/Caches`, or `$XDG_CACHE_HOME`, normally `~/.cache`). To get new takes, quit the editor and every other copy of the engine, then delete only the `.pcm` files there. Leave the settings alone: they hold your dictionary and your key.
 
 ## Develop
 

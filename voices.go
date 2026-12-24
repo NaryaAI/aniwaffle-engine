@@ -122,6 +122,13 @@ type voiceFetch struct {
 	done chan struct{}
 }
 
+// useVoices replaces the list. A request for it that still runs may belong to another key and no longer counts.
+func (s *server) useVoices(v []Voice) {
+	s.voiceMu.Lock()
+	defer s.voiceMu.Unlock()
+	s.voices, s.voicesAt, s.fetch = v, time.Now(), nil
+}
+
 // list returns the voices in the order of place. voiceMu is never held while the network is used.
 func (s *server) list(ctx context.Context, refresh bool) []Voice {
 	key := s.key()
@@ -137,7 +144,6 @@ func (s *server) list(ctx context.Context, refresh bool) []Voice {
 		go func() {
 			defer close(f.done)
 			v, err := s.api.voices(context.Background(), key)
-			slices.SortStableFunc(v, func(a, b Voice) int { return a.place() - b.place() })
 			if err != nil {
 				log.Print("using the last known voice list: ", err)
 			}

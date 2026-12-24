@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	version    = "0.1.2"
+	version    = "0.1.3"
 	userAgent  = "aniwaffle-voicevox/" + version
 	clientName = "voicevox/" + version // sent as X-Aniwaffle-Client
 	mono       = "waffle:0.1-preview"
@@ -195,6 +195,7 @@ func (c *client) do(ctx context.Context, method, path, key, once string, body []
 	return data, res.Header, nil
 }
 
+// voices asks for the voices that can speak, in the order of place.
 func (c *client) voices(ctx context.Context, key string) ([]Voice, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -206,7 +207,9 @@ func (c *client) voices(ctx context.Context, key string) ([]Voice, error) {
 	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, &apiError{502, "bad_response", "The voice list could not be read."}
 	}
-	return slices.DeleteFunc(out.Voices, func(v Voice) bool { return !v.speaks() }), nil
+	list := slices.DeleteFunc(out.Voices, func(v Voice) bool { return !v.speaks() })
+	slices.SortStableFunc(list, func(a, b Voice) int { return a.place() - b.place() })
+	return list, nil
 }
 
 // speech returns 16-bit mono PCM. The same line, voice, model and rate is generated once and then read from disk.
@@ -214,6 +217,9 @@ func (c *client) voices(ctx context.Context, key string) ([]Voice, error) {
 func (c *client) speech(ctx context.Context, text, voice, model string, rate int) ([]byte, error) {
 	id := fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%q %q %q %d", text, voice, model, rate)))
 	for {
+		if ctx.Err() != nil { // nobody waits for this line any more, so it must not start
+			return nil, ctx.Err()
+		}
 		c.mu.Lock()
 		j := c.jobs[id]
 		if j != nil && j.waiters == 0 { // cancelled and still stopping: its request must be on record before a new one
@@ -305,21 +311,22 @@ func (c *client) make(ctx context.Context, id, text, voice, model string, rate i
 		e, failed := err.(*apiError)
 		running := failed && e.code == "idempotency_in_progress"
 		gone := failed && e.code == "idempotency_result_unavailable"
-		if failed && (e.status >= 500 || running) {
-			c.remember(id, once) // it may still have been made
-		} else {
+		limited := failed && e.status == 429
+		switch {
+		case err == nil || gone:
 			c.remember(id, "")
+		case failed && e.status >= 500 || running || limited:
+			c.remember(id, once) // it may have been made, now or by an earlier request with this key
+		} // Any other refusal says nothing about an earlier request, so its key stays on record.
+		if gone { // Only the user can decide to pay for another take.
+			return nil, &apiError{410, e.code, "The recording is no longer available. It may already have been charged. " +
+				"Playing the line again makes a new one and can cost credits."}
 		}
-		if (running || gone || failed && e.status == 429) && try < 5 {
-			if !running {
-				once = rand.Text() // only a request that is still running keeps its key
-			}
-			if !gone {
-				wait, _ := strconv.Atoi(header.Get("Retry-After"))
-				select {
-				case <-time.After(time.Duration(min(max(wait, 1), 15)) * time.Second):
-				case <-ctx.Done():
-				}
+		if (running || limited) && try < 5 {
+			wait, _ := strconv.Atoi(header.Get("Retry-After"))
+			select {
+			case <-time.After(time.Duration(min(max(wait, 1), 15)) * time.Second):
+			case <-ctx.Done():
 			}
 			continue
 		}
@@ -334,9 +341,8 @@ func (c *client) make(ctx context.Context, id, text, voice, model string, rate i
 
 // checkAudio refuses an answer that is not the audio that was asked for, before it is saved.
 func checkAudio(pcm []byte, contentType string, rate int) error {
-	kind, params, _ := mime.ParseMediaType(contentType)
-	matches := func(name string, want int) bool { return params[name] == "" || params[name] == strconv.Itoa(want) }
-	if !strings.HasPrefix(kind, "audio/") || !matches("rate", rate) || !matches("channels", 1) || len(pcm) == 0 || len(pcm)%2 != 0 {
+	kind, params, err := mime.ParseMediaType(contentType)
+	if err != nil || kind != "audio/pcm" || params["rate"] != strconv.Itoa(rate) || params["channels"] != "1" || len(pcm) == 0 || len(pcm)%2 != 0 {
 		return &apiError{502, "bad_response", "The answer from aniwaffle.com is not the audio that was asked for."}
 	}
 	return nil

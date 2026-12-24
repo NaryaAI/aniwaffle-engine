@@ -342,20 +342,103 @@ func TestRetries(t *testing.T) {
 		if len(keys) != 7 {
 			t.Errorf("%d requests", len(keys))
 		}
-		up.set(func(n int, w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("Idempotency-Key") == keys[0] {
-				refuse(410, "idempotency_result_unavailable")(n, w, r)
-				return
-			}
-			w.Write(make([]byte, 9600))
-		})
-		if err := speak(); err != nil || len(up.sent()) != 9 {
-			t.Error(err, len(up.sent()))
+		// A result that is gone may have been paid for. Only a new play by the user orders another one.
+		up.set(refuse(410, "idempotency_result_unavailable"))
+		if err := speak(); err == nil || !strings.HasPrefix(err.Error(), "410 ") || !strings.Contains(err.Error(), "may already have been charged") {
+			t.Error(err)
 		}
-		up.set(refuse(429, "rate_limited"))
-		_, err := s.api.speech(t.Context(), "二", "builtin_voice_068", mono, 48000)
-		if err == nil || !strings.HasPrefix(err.Error(), "429 rate_limited") || len(s.api.unsure) != 0 {
-			t.Error(err, len(s.api.unsure))
+		time.Sleep(time.Hour)
+		if len(up.sent()) != 8 {
+			t.Error("ordered again by itself:", len(up.sent()))
+		}
+		up.set(nil)
+		if err := speak(); err != nil {
+			t.Error(err)
+		}
+		if keys := up.sent(); len(keys) != 9 || keys[7] != keys[0] || keys[8] == keys[0] {
+			t.Error("the next play has to be one new order", len(keys))
+		}
+	})
+}
+
+// shop makes and charges one line per Idempotency-Key, like the API. While limited, it answers 429 before it looks at the key.
+type shop struct {
+	paid                map[string]bool
+	lose, limited, deny int // how many of the next answers are lost, 429 or 402
+}
+
+func (b *shop) serve(_ int, w http.ResponseWriter, r *http.Request) {
+	if b.limited > 0 {
+		b.limited--
+		w.WriteHeader(429)
+		io.WriteString(w, `{"code":"rate_limited"}`)
+		return
+	}
+	if b.deny > 0 {
+		b.deny--
+		w.WriteHeader(402)
+		io.WriteString(w, `{"code":"insufficient_credit"}`)
+		return
+	}
+	b.paid[r.Header.Get("Idempotency-Key")] = true
+	if b.lose > 0 {
+		b.lose--
+		panic(http.ErrAbortHandler)
+	}
+	w.Write(make([]byte, 9600))
+}
+
+func TestOneLineIsPaidOnce(t *testing.T) {
+	type play struct {
+		before shop   // what the next answers are
+		want   string // the start of the error, or empty for a line that plays
+	}
+	for name, plays := range map[string][]play{
+		"lost, 429, success":          {{shop{lose: 1}, "502 "}, {shop{limited: 1}, ""}},
+		"429 until it gives up":       {{shop{limited: 6}, "429 "}, {shop{}, ""}},
+		"lost, 429 until it gives up": {{shop{lose: 1}, "502 "}, {shop{limited: 6}, "429 "}, {shop{}, ""}},
+		"lost, no credits, success":   {{shop{lose: 1}, "502 "}, {shop{deny: 1}, "402 "}, {shop{}, ""}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inBubble(t, func(t *testing.T, s *server, up *speaker, _ *cable) {
+				paid := map[string]bool{}
+				for i, p := range plays {
+					p.before.paid = paid
+					up.set(p.before.serve)
+					_, err := s.api.speech(t.Context(), "一", "builtin_voice_068", mono, 48000)
+					if p.want == "" && err != nil || p.want != "" && (err == nil || !strings.HasPrefix(err.Error(), p.want)) {
+						t.Errorf("play %d: %v", i+1, err)
+					}
+				}
+				keys := up.sent()
+				for _, key := range keys {
+					if key != keys[0] {
+						t.Fatal("a line that may be paid was asked for with another key")
+					}
+				}
+				if len(paid) != 1 || len(s.api.unsure) != 0 {
+					t.Error("paid", len(paid), "left", len(s.api.unsure))
+				}
+			})
+		})
+	}
+}
+
+func TestNobodyWaitsAnyMore(t *testing.T) {
+	inBubble(t, func(t *testing.T, s *server, up *speaker, _ *cable) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		for range 50 {
+			if _, err := s.api.speech(ctx, "一", "builtin_voice_068", mono, 48000); err != context.Canceled {
+				t.Error(err)
+			}
+			if len(s.api.jobs) != 0 {
+				t.Fatal("a line was started")
+			}
+		}
+		time.Sleep(time.Minute)
+		if len(up.sent()) != 0 {
+			t.Error(len(up.sent()), "requests")
 		}
 	})
 }

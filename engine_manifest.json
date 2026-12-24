@@ -3,7 +3,7 @@
   "name": "Aniwaffle Engine",
   "brand_name": "Aniwaffle",
   "uuid": "6b0f3f0e-5d0c-4e0e-9a53-0a4c1f7b2062",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "url": "https://aniwaffle.com",
   "command": "aniwaffle-engine",
   "port": 50062,

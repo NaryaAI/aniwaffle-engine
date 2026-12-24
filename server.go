@@ -63,6 +63,13 @@ type config struct {
 	Words map[string]Word `json:"dictionary,omitempty"`
 }
 
+// problem stays on the settings page until the same line plays or the settings change.
+type problem struct {
+	*apiError
+	line string    // the voice and text it is about, or empty
+	at   time.Time // so that the user can tell an old one
+}
+
 type server struct {
 	api        *client
 	host       string   // the address given with --host
@@ -77,7 +84,7 @@ type server struct {
 
 	mu       sync.Mutex // never held while a reply is written or a file or the network is used
 	cfg      config     // replaced as a whole, so its dictionary can be read without the lock
-	problem  *apiError  // the last problem
+	problem  problem    // what went wrong last, for the settings page
 	browseAt time.Time
 
 	voiceMu  sync.Mutex
@@ -87,7 +94,7 @@ type server struct {
 }
 
 func newServer(base, configDir, cacheDir, envKey string) (*server, error) {
-	s := &server{host: "127.0.0.1", file: filepath.Join(configDir, "config.json"), envKey: strings.TrimSpace(envKey), voices: builtIn}
+	s := &server{host: "127.0.0.1", file: filepath.Join(configDir, "config.json"), envKey: envKey, voices: builtIn}
 	var err error
 	if s.cfg, err = s.load(); err != nil {
 		return nil, err
@@ -108,7 +115,6 @@ func (s *server) load() (config, error) {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return c, fmt.Errorf("the settings file cannot be read: %w", err)
 	}
-	c.Key = strings.TrimSpace(c.Key)
 	if c.Words == nil {
 		c.Words = map[string]Word{}
 	}
@@ -188,16 +194,25 @@ func problemOf(err error) *apiError {
 func (s *server) setProblem(e *apiError) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.problem = e
+	s.problem = problem{e, "", time.Now()}
+}
+
+// played forgets the last problem if it was about this line.
+func (s *server) played(line string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.problem.line == line {
+		s.problem = problem{}
+	}
 }
 
 // report remembers a problem for the settings page and opens that page.
 // The editor itself only says that playback failed, never why.
-func (s *server) report(err error) *apiError {
+func (s *server) report(err error, line string) *apiError {
 	log.Print("problem: ", err)
 	e := problemOf(err)
 	s.mu.Lock()
-	s.problem = e
+	s.problem = problem{e, line, time.Now()}
 	open := s.browse != nil && time.Since(s.browseAt) > 30*time.Second
 	if open {
 		s.browseAt = time.Now()
@@ -398,7 +413,8 @@ func manifest() map[string]any {
 		"入力した文章は音声生成のためaniwaffle.comに送信され、Aniwaffleのクレジットを使います。\n\n" +
 		"利用規約: https://aniwaffle.com/terms.html\n"
 	m["update_infos"] = []any{
-		map[string]any{"version": version, "descriptions": []string{"Macで設定ページが開かない問題を修正", "[NASA]のような括弧付きの言葉を読み上げるように変更", "使えないボイスを一覧から除外", "設定の保存と通信をより安全に変更"}, "contributors": []string{}},
+		map[string]any{"version": version, "descriptions": []string{"通信が途切れたり混み合ったりしたあとの再生で、クレジットが二重にかかることがある問題を修正", "直前の問題を設定ページに時刻付きで表示"}, "contributors": []string{}},
+		map[string]any{"version": "0.1.2", "descriptions": []string{"Macで設定ページが開かない問題を修正", "[NASA]のような括弧付きの言葉を読み上げるように変更", "使えないボイスを一覧から除外", "設定の保存と通信をより安全に変更"}, "contributors": []string{}},
 		map[string]any{"version": "0.1.1", "descriptions": []string{"商用利用できるKohana、Miharu、Shihoを一覧の先頭に移動"}, "contributors": []string{}},
 		map[string]any{"version": "0.1.0", "descriptions": []string{"最初のバージョン"}, "contributors": []string{}},
 	}
@@ -465,14 +481,14 @@ func (s *server) phrases(w http.ResponseWriter, r *http.Request) ([]Phrase, bool
 	}
 	text, ok := applyDictionary(r.FormValue("text"), s.words())
 	if !ok {
-		s.tooLong(w)
+		s.tooLong(w, "")
 		return nil, false
 	}
 	return phrases(text), true
 }
 
-func (s *server) tooLong(w http.ResponseWriter) {
-	e := s.report(&apiError{422, "line_too_long", fmt.Sprintf("A line can have at most %d characters after the dictionary was applied. Split the line.", textLimit)})
+func (s *server) tooLong(w http.ResponseWriter, line string) {
+	e := s.report(&apiError{422, "line_too_long", fmt.Sprintf("A line can have at most %d characters with its style and the readings of the dictionary. Split the line.", textLimit)}, line)
 	fail(w, e.status, e.Error())
 }
 
@@ -498,8 +514,9 @@ func (s *server) synthesis(w http.ResponseWriter, r *http.Request) {
 	}
 	audio := wave{rate: rate, channels: 1}
 	text := speechText(q.text(), tag)
+	line := voice.ID + " " + text
 	if characters(text) > textLimit {
-		s.tooLong(w)
+		s.tooLong(w, line)
 		return
 	}
 	if speakable(text) {
@@ -508,12 +525,12 @@ func (s *server) synthesis(w http.ResponseWriter, r *http.Request) {
 			return // nobody is there to read the answer
 		}
 		if err != nil {
-			e := s.report(err)
+			e := s.report(err, line)
 			fail(w, e.status, e.Error())
 			return
 		}
 		audio.samples = pcmSamples(pcm)
-		s.setProblem(nil)
+		s.played(line)
 	}
 	channels := 1
 	if q.OutputStereo {
@@ -523,10 +540,13 @@ func (s *server) synthesis(w http.ResponseWriter, r *http.Request) {
 	w.Write(audio.finish(q.VolumeScale, q.PrePhonemeLength, q.PostPhonemeLength).convert(q.OutputSamplingRate, channels).encode())
 }
 
+// notSaved leaves the reason to the log, because it can hold a path with the user's name.
+const notSaved = "The change was not saved. The engine's log says why."
+
 func (s *server) saved(w http.ResponseWriter, err error) {
 	if err != nil {
 		log.Print("could not save the settings: ", err)
-		fail(w, 500, "The change was not saved: "+err.Error())
+		fail(w, 500, notSaved)
 		return
 	}
 	w.WriteHeader(204)
@@ -569,11 +589,11 @@ var page = template.Must(template.New("page").Parse(pageHTML))
 
 func (s *server) page(w http.ResponseWriter, r *http.Request, notice string) {
 	s.mu.Lock()
-	problem := s.problem
-	if problem == nil {
-		problem = &apiError{}
+	p := s.problem
+	if p.apiError == nil {
+		p.apiError = &apiError{}
 	}
-	data := map[string]any{"Notice": notice, "Problem": problem.code, "Status": problem.status, "Detail": problem.detail, "Flash": s.cfg.Model == flash,
+	data := map[string]any{"Notice": notice, "Problem": p.code, "Status": p.status, "Detail": p.detail, "At": p.at.Format("15:04"), "Flash": s.cfg.Model == flash,
 		"HasKey": s.envKey != "" || s.cfg.Key != "", "FromEnv": s.envKey != "", "URL": "http://" + r.Host}
 	s.mu.Unlock()
 	data["Ja"] = strings.HasPrefix(r.Header.Get("Accept-Language"), "ja") || strings.Contains(r.URL.RawQuery, "ja")
@@ -586,30 +606,37 @@ func (s *server) page(w http.ResponseWriter, r *http.Request, notice string) {
 }
 
 func (s *server) saveSettings(w http.ResponseWriter, r *http.Request) {
-	key := strings.TrimSpace(r.PostFormValue("key"))
+	refuse := func(err error) {
+		s.setProblem(problemOf(err))
+		s.page(w, r, "")
+	}
+	err := r.ParseForm()
+	key, model := r.PostForm.Get("key"), r.PostForm.Get("model") // an empty key means: keep the one in use
+	if err != nil || model != mono && model != flash {
+		refuse(&apiError{400, "not_saved", "The form arrived incomplete, or with a model the engine does not know."})
+		return
+	}
+	var voices []Voice
 	if key != "" {
-		if _, err := s.api.voices(r.Context(), key); err != nil {
-			s.setProblem(problemOf(err))
-			s.page(w, r, "")
+		if voices, err = s.api.voices(r.Context(), key); err != nil {
+			refuse(err)
 			return
 		}
 	}
-	err := s.change(func(c *config) {
+	err = s.change(func(c *config) {
 		if key != "" {
 			c.Key = key
 		}
-		c.Model = mono
-		if r.PostFormValue("model") == flash {
-			c.Model = flash
-		}
+		c.Model = model
 	})
 	if err != nil {
 		log.Print("could not save the settings: ", err)
-		s.setProblem(&apiError{500, "not_saved", err.Error()})
-		s.page(w, r, "")
+		refuse(&apiError{500, "not_saved", notSaved})
 		return
 	}
+	if key != "" && s.envKey == "" {
+		s.useVoices(voices)
+	}
 	s.setProblem(nil)
-	s.list(r.Context(), true)
 	s.page(w, r, "saved")
 }

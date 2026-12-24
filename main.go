@@ -86,7 +86,7 @@ func main() {
 		s.browse = func() { openBrowser(address) }
 		ask := sync.OnceFunc(func() {
 			if s.key() == "" {
-				s.report(&apiError{401, "no_key", "No API key is set."})
+				s.report(&apiError{401, "no_key", "No API key is set."}, "")
 			}
 		})
 		if os.Getenv("VV_OUTPUT_LOG_UTF8") != "" { // set by the editor

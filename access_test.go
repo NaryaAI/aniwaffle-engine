@@ -289,6 +289,11 @@ func TestAnswersOfTheAPI(t *testing.T) {
 		"empty":          {audio(pcm, 0), 502, "not the audio"},
 		"half a sample":  {audio(pcm, 9601), 502, "not the audio"},
 		"a page":         {audio("text/html", 9600), 502, "not the audio"},
+		"AAC":            {audio("audio/aac;rate=48000;channels=1", 9600), 502, "not the audio"},
+		"WAV":            {audio("audio/wav", 9600), 502, "not the audio"},
+		"no rate":        {audio("audio/pcm;channels=1", 9600), 502, "not the audio"},
+		"no channels":    {audio("audio/pcm;rate=48000", 9600), 502, "not the audio"},
+		"broken type":    {audio(pcm+";x", 9600), 502, "not the audio"},
 		"another rate":   {audio("audio/pcm;rate=24000;channels=1", 9600), 502, "not the audio"},
 		"stereo":         {audio("audio/pcm;rate=48000;channels=2", 9600), 502, "not the audio"},
 		"good":           {audio(pcm, 9600), 200, "RIFF"},
@@ -319,7 +324,7 @@ func TestUnusableKeys(t *testing.T) {
 	calls := 0
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++ }))
 	defer up.Close()
-	for _, key := range []string{"awp_a b", "awp_a\nb", "awp_a\x00", "awp_あ", "awp_\u00a0b"} {
+	for _, key := range []string{"awp_a b", "awp_a\nb", "awp_a\x00", "awp_あ", "awp_\u00a0b", " ", "\n", " awp_a", "awp_a\n"} {
 		dir := t.TempDir()
 		stored, _ := json.Marshal(config{Key: key})
 		os.WriteFile(filepath.Join(dir, "config.json"), stored, 0o600)
@@ -330,11 +335,118 @@ func TestUnusableKeys(t *testing.T) {
 			}
 		}
 		s := start(t, up.URL, t.TempDir(), "")
-		if w := ask(s, "POST", "/", "key="+url.QueryEscape(key), own, ""); !strings.Contains(w.Body.String(), "wrong or disabled") || s.key() != "" {
+		if w := ask(s, "POST", "/", "key="+url.QueryEscape(key)+"&model="+mono, own, ""); !strings.Contains(w.Body.String(), "wrong or disabled") || s.key() != "" {
 			t.Errorf("%q from the page was accepted", key)
 		}
 	}
 	if calls != 0 {
 		t.Error(calls, "requests with an unusable key")
+	}
+}
+
+func TestSettingsForm(t *testing.T) {
+	s, _, _ := setup(t, "")
+	if w := ask(s, "POST", "/", "key=good&model="+flash, own, ""); !strings.Contains(w.Body.String(), "Saved.") {
+		t.Fatal(w.Body)
+	}
+	before, _ := os.ReadFile(s.file)
+	for name, form := range map[string]string{
+		"too large":     "model=" + mono + "&x=" + strings.Repeat("a", bodyLimit),
+		"broken":        "model=" + mono + "&x=%zz",
+		"unknown model": "model=other",
+		"no model":      "key=good",
+	} {
+		w := ask(s, "POST", "/", form, own, "")
+		after, _ := os.ReadFile(s.file)
+		if !strings.Contains(w.Body.String(), "could not be saved") || s.model() != flash || s.key() != "good" || !bytes.Equal(before, after) {
+			t.Errorf("%s: the settings changed or the page does not say why not", name)
+		}
+	}
+	if ask(s, "POST", "/", "key=&model="+mono, own, ""); s.key() != "good" || s.model() != mono {
+		t.Error("an empty key field keeps the key")
+	}
+}
+
+// The names of another workspace's voices must not stay on after the key was changed.
+func TestNewKeyBringsItsVoices(t *testing.T) {
+	calls, stalled := map[string]int{}, make(chan struct{})
+	entered := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if key == "a" {
+			close(entered)
+			<-stalled
+		} else {
+			calls[key]++
+		}
+		if calls[key] > 1 {
+			w.WriteHeader(500)
+			return
+		}
+		fmt.Fprintf(w, `{"voices":[{"id":"x_%s","name":"of %s"},{"id":"builtin_voice_068","name":"Kohana"}]}`, key, key)
+	}))
+	defer up.Close()
+	s := start(t, up.URL, t.TempDir(), "")
+	s.change(func(c *config) { c.Key = "a" })
+	late := make(chan struct{})
+	go func() { s.list(t.Context(), true); close(late) }() // still on its way when the key changes
+	<-entered
+	if w := ask(s, "POST", "/", "key=b&model="+mono, own, ""); !strings.Contains(w.Body.String(), "Saved.") {
+		t.Fatal(w.Body)
+	}
+	close(stalled)
+	<-late
+	if v := s.list(t.Context(), false); len(v) != 2 || v[0].Name != "Kohana" || v[1].Name != "of b" || calls["b"] != 1 {
+		t.Error(v, calls)
+	}
+}
+
+func TestLastProblemStays(t *testing.T) {
+	fails := true
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fails {
+			w.WriteHeader(403)
+			return
+		}
+		w.Header().Set("Content-Type", "audio/pcm;rate=48000;channels=1")
+		w.Write(make([]byte, 9600))
+	}))
+	defer up.Close()
+	s := start(t, up.URL, t.TempDir(), "good")
+	play := func(text string) int {
+		query := ask(s, "POST", "/audio_query?speaker=6800&text="+text, "", own, "").Body.String()
+		return ask(s, "POST", "/synthesis?speaker=6800", query, own, "").Code
+	}
+	shown := func() bool { return strings.Contains(ask(s, "GET", "/", "", own, "").Body.String(), "403 http_403") }
+	if play("a") != 403 || !shown() {
+		t.Fatal("the problem is not on the page")
+	}
+	fails = false
+	if play("b") != 200 || !shown() {
+		t.Error("another line took the reason away")
+	}
+	if play("a") != 200 || shown() {
+		t.Error("the line plays, but the page still shows its problem")
+	}
+	fails = true
+	if play("c"); !shown() {
+		t.Error("no problem")
+	}
+	if ask(s, "POST", "/", "model="+mono, own, ""); shown() {
+		t.Error("changed settings start afresh")
+	}
+}
+
+// The path holds the name of the computer's user. It belongs in the local log only.
+func TestPathsStayInTheLog(t *testing.T) {
+	s, _, _ := setup(t, "good")
+	os.Mkdir(s.file, 0o700)
+	for _, w := range []*httptest.ResponseRecorder{
+		ask(s, "POST", "/", "model="+mono, own, ""), ask(s, "GET", "/", "", own, ""), ask(s, "DELETE", "/user_dict_word/1", "", own, ""),
+		ask(s, "POST", "/user_dict_word?surface=a&pronunciation=b", "", own, ""),
+	} {
+		if strings.Contains(w.Body.String(), filepath.Dir(s.file)) || strings.Contains(w.Body.String(), "config.json") {
+			t.Errorf("%.500s", w.Body)
+		}
 	}
 }
