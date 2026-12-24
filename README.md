@@ -24,6 +24,8 @@ It listens on `http://127.0.0.1:50062` and opens a settings page there for the A
 
 `ANIWAFFLE_API_KEY` in the environment takes priority over a saved key.
 
+Each request names the tool and its version (`X-Aniwaffle-Client: voicevox/0.1.1`) and nothing about you or your computer.
+
 ## What carries over
 
 | From the client | What happens |
@@ -53,6 +55,6 @@ go test ./...
 ./build.sh   # writes dist/, needs python3 for zip
 ```
 
-`voices.json` lists the built-in voices shown before a key is set. Never change the order of `styles` in `voices.go` or the way style IDs are made: saved projects depend on them.
+`voices.json` lists the built-in voices shown before a key is set. Kohana, Miharu and Shiho come first, because their audio may be used commercially when it is made on a paid plan. The order may change. Never change the order of `styles` in `voices.go` or the way style IDs are made: saved projects depend on them.
 
 MIT license. The program includes the Go standard library, see `licenses/GO_LICENSE`.

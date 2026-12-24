@@ -287,7 +287,10 @@ func manifest() map[string]any {
 		"VOICEVOXプロジェクトが提供・承認するものではありません。\n\n" +
 		"入力した文章は音声生成のためaniwaffle.comに送信され、Aniwaffleのクレジットを使います。\n\n" +
 		"利用規約: https://aniwaffle.com/terms.html\n"
-	m["update_infos"] = []any{map[string]any{"version": version, "descriptions": []string{"最初のバージョン"}, "contributors": []string{}}}
+	m["update_infos"] = []any{
+		map[string]any{"version": version, "descriptions": []string{"商用利用できるKohana、Miharu、Shihoを一覧の先頭に移動"}, "contributors": []string{}},
+		map[string]any{"version": "0.1.0", "descriptions": []string{"最初のバージョン"}, "contributors": []string{}},
+	}
 	m["dependency_licenses"] = []any{map[string]any{"name": "Go", "version": nil, "license": "BSD-3-Clause", "text": goLicense}}
 	return m
 }

@@ -21,8 +21,9 @@ import (
 )
 
 const (
-	version    = "0.1.0"
+	version    = "0.1.1"
 	userAgent  = "aniwaffle-voicevox/" + version
+	clientName = "voicevox/" + version // sent as X-Aniwaffle-Client
 	mono       = "waffle:0.1-preview"
 	flash      = "waffle:0.1-flash-preview"
 	cacheLimit = 500 << 20 // bytes of finished lines kept on disk
@@ -90,6 +91,7 @@ func (c *client) do(ctx context.Context, method, path, key, once string, body []
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("X-Aniwaffle-Client", clientName)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Idempotency-Key", once)

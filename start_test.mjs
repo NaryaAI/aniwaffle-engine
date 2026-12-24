@@ -24,7 +24,7 @@ const get = async (at) => {
 }
 await Promise.race([failed, (async () => {
   const version = await get('/version'), speakers = await get('/speakers')
-  if (version !== manifest.version || !speakers.some(s => s.name === 'Nagi')) throw new Error(`version ${version}, ${speakers.length} voices`)
+  if (version !== manifest.version || speakers[0].name !== 'Kohana') throw new Error(`version ${version}, ${speakers.length} voices, first ${speakers[0]?.name}`)
   console.log(`version ${version}, ${speakers.length} voices`)
 })()])
 engine.removeAllListeners('exit')

@@ -97,7 +97,19 @@ func (v Voice) sample() []string {
 	return []string{"https://aniwaffle.com/voice-previews/" + strings.ToLower(v.Name) + ".wav"}
 }
 
-// list returns the built-in voices first, then the workspace's own.
+// place puts the voices for commercial use first, so the editor opens with Kohana, then the other built-in
+// voices, then the workspace's own. The order is free to change: projects save style IDs, not places.
+func (v Voice) place() int {
+	if i := slices.Index([]string{"builtin_voice_068", "builtin_voice_067", "builtin_voice_069"}, v.ID); i >= 0 {
+		return i
+	}
+	if v.isBuiltIn() {
+		return 3
+	}
+	return 4
+}
+
+// list returns the voices in the order of place.
 func (s *server) list(refresh bool) []Voice {
 	s.voiceMu.Lock()
 	defer s.voiceMu.Unlock()
@@ -105,15 +117,7 @@ func (s *server) list(refresh bool) []Voice {
 		if v, err := s.api.voices(context.Background(), key); err != nil {
 			log.Print("using the last known voice list: ", err)
 		} else {
-			slices.SortStableFunc(v, func(a, b Voice) int {
-				if a.isBuiltIn() == b.isBuiltIn() {
-					return 0
-				}
-				if a.isBuiltIn() {
-					return -1
-				}
-				return 1
-			})
+			slices.SortStableFunc(v, func(a, b Voice) int { return a.place() - b.place() })
 			s.voices = v
 		}
 		s.voicesAt = time.Now()

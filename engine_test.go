@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -57,8 +58,33 @@ func TestStyleIDsNeverChange(t *testing.T) {
 	if n := (Voice{ID: "builtin_voice_062"}).styleBase(); n != 6200 {
 		t.Error(n)
 	}
+	if n := (Voice{ID: "builtin_voice_068"}).styleBase(); n != 6800 {
+		t.Error(n)
+	}
 	if n := (Voice{ID: "variant_example"}).styleBase(); n != 968127500 {
 		t.Error(n)
+	}
+}
+
+// packaged is the version the editor reads from the package.
+var packaged = func() string {
+	var m struct{ Version string }
+	json.Unmarshal(manifestJSON, &m)
+	return m.Version
+}()
+
+// The editor starts with the first voice, so that one has to be cleared for commercial use, with and without a key.
+func TestVoicesForCommercialUseComeFirst(t *testing.T) {
+	for _, key := range []string{"", "good"} {
+		s, _, _ := setup(t, key)
+		var names []string
+		for _, v := range s.list(true)[:4] {
+			names = append(names, v.Name+" "+v.CommercialUse)
+		}
+		want := []string{"Kohana allowed", "Miharu allowed", "Shiho allowed"}
+		if !slices.Equal(names[:3], want) || strings.Contains(names[3], "allowed") {
+			t.Errorf("key %q: %q", key, names)
+		}
 	}
 }
 
@@ -72,13 +98,15 @@ type upstream struct {
 func setup(t *testing.T, key string) (*server, *httptest.Server, *upstream) {
 	up := &upstream{}
 	up.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer good" || r.Header.Get("User-Agent") != userAgent {
+		if r.Header.Get("Authorization") != "Bearer good" || r.Header.Get("User-Agent") != userAgent || r.Header.Get("X-Aniwaffle-Client") != "voicevox/"+packaged {
 			w.WriteHeader(401)
 			io.WriteString(w, `{"code":"unauthorized","detail":"bad key"}`)
 			return
 		}
 		if r.URL.Path == "/v1/voices" {
-			io.WriteString(w, `{"voices":`+string(builtInJSON)+`}`)
+			list := slices.Clone(builtIn)
+			slices.Reverse(list) // the service has its own order
+			json.NewEncoder(w).Encode(map[string]any{"voices": list})
 			return
 		}
 		if up.calls.Add(1) == 1 {
@@ -115,14 +143,14 @@ func post(t *testing.T, address string, body []byte, origin string) (int, []byte
 
 func TestLineIsPaidForOnce(t *testing.T) {
 	_, local, up := setup(t, "good")
-	status, query := post(t, local.URL+"/audio_query?speaker=6201&text="+url.QueryEscape("凪だよ、よろしく！"), nil, "app://.")
+	status, query := post(t, local.URL+"/audio_query?speaker=6801&text="+url.QueryEscape("こはなだよ、よろしく！"), nil, "app://.")
 	if status != 200 {
 		t.Fatal(status, string(query))
 	}
 	var wait sync.WaitGroup
 	for range 3 { // play and export at the same moment
 		wait.Go(func() {
-			if status, b := post(t, local.URL+"/synthesis?speaker=6201", query, "app://."); status != 200 || string(b[:4]) != "RIFF" {
+			if status, b := post(t, local.URL+"/synthesis?speaker=6801", query, "app://."); status != 200 || string(b[:4]) != "RIFF" {
 				t.Error(status, string(b))
 			}
 		})
@@ -130,7 +158,7 @@ func TestLineIsPaidForOnce(t *testing.T) {
 	wait.Wait()
 	louder := bytes.Replace(query, []byte(`"volumeScale":1`), []byte(`"volumeScale":2`), 1)
 	louder = bytes.Replace(louder, []byte(`"outputStereo":false`), []byte(`"outputStereo":true`), 1)
-	status, b := post(t, local.URL+"/synthesis?speaker=6201", louder, "")
+	status, b := post(t, local.URL+"/synthesis?speaker=6801", louder, "")
 	header := binary.LittleEndian
 	if status != 200 || header.Uint16(b[22:]) != 2 || header.Uint32(b[24:]) != 48000 || len(b) != 44+(4800+2*4800)*2*2 || header.Uint16(b[len(b)/2:]) != 32767 {
 		t.Error(status, header.Uint16(b[22:]), header.Uint32(b[24:]), len(b))
@@ -138,7 +166,7 @@ func TestLineIsPaidForOnce(t *testing.T) {
 	if n := up.calls.Load(); n != 2 { // one 429 and one real answer
 		t.Errorf("%d requests", n)
 	}
-	if up.last["text"] != "<happy>凪だよ、よろしく！</happy>" || up.last["voice_id"] != "builtin_voice_062" || up.last["model"] != mono {
+	if up.last["text"] != "<happy>こはなだよ、よろしく！</happy>" || up.last["voice_id"] != "builtin_voice_068" || up.last["model"] != mono {
 		t.Error(up.last)
 	}
 }
@@ -147,7 +175,7 @@ func TestOnlyLocalAppsMayCall(t *testing.T) {
 	_, local, up := setup(t, "good")
 	for origin, want := range map[string]int{"https://evil.example": 403, "http://localhost.evil.example": 403, "null": 403,
 		"app://.": 200, "http://localhost:3000": 200, "chrome-extension://abc": 200} {
-		if status, _ := post(t, local.URL+"/audio_query?speaker=6200&text=a", nil, origin); status != want {
+		if status, _ := post(t, local.URL+"/audio_query?speaker=6800&text=a", nil, origin); status != want {
 			t.Errorf("%s: %d", origin, status)
 		}
 	}
@@ -180,14 +208,14 @@ func TestKeyPage(t *testing.T) {
 
 func TestDictionary(t *testing.T) {
 	_, local, _ := setup(t, "")
-	status, id := post(t, local.URL+"/user_dict_word?surface=Nagi&pronunciation=ナギ&accent_type=1", nil, "")
+	status, id := post(t, local.URL+"/user_dict_word?surface=Kohana&pronunciation=コハナ&accent_type=1", nil, "")
 	if status != 200 {
 		t.Fatal(status)
 	}
-	_, b := post(t, local.URL+"/audio_query?speaker=6200&text="+url.QueryEscape("Nagiです<happy>"), nil, "")
+	_, b := post(t, local.URL+"/audio_query?speaker=6800&text="+url.QueryEscape("Kohanaです<happy>"), nil, "")
 	var q AudioQuery
 	json.Unmarshal(b, &q)
-	if q.text() != "ナギです<happy>" {
+	if q.text() != "コハナです<happy>" {
 		t.Error(q.text())
 	}
 	var word string
@@ -318,9 +346,9 @@ func TestLostNetwork(t *testing.T) {
 	t.Cleanup(func() { local.Close(); listener.Close(); up.CloseClientConnections(); up.Close() })
 
 	play := func(line string) (int, string, time.Duration) {
-		_, query := post(t, local.URL+"/audio_query?speaker=6200&text="+url.QueryEscape(line), nil, "")
+		_, query := post(t, local.URL+"/audio_query?speaker=6800&text="+url.QueryEscape(line), nil, "")
 		start := time.Now()
-		status, b := post(t, local.URL+"/synthesis?speaker=6200", query, "")
+		status, b := post(t, local.URL+"/synthesis?speaker=6800", query, "")
 		return status, string(b[:min(len(b), 200)]), time.Since(start)
 	}
 	expect := func(what, line string, want int, most time.Duration) {
